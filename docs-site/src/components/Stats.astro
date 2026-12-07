@@ -1,0 +1,14 @@
+---
+// A row of headline stats. Each item: { value, label }.
+interface Stat { value: string; label: string }
+interface Props { items: Stat[] }
+const { items } = Astro.props;
+---
+<div class="oculix-stats">
+  {items.map((stat) => (
+    <div class="oculix-stat">
+      <span class="oculix-stat-value">{stat.value}</span>
+      <span class="oculix-stat-label">{stat.label}</span>
+    </div>
+  ))}
+</div>

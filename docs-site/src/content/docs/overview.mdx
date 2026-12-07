@@ -1,0 +1,163 @@
+---
+title: Overview
+description: Manager-based Java framework on top of OculiX for visual UI test automation.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import CodeWindow from '../../components/CodeWindow.astro';
+import geckoIcon from '../../assets/gecko.png';
+import sikulixRaiman from '../../assets/sikulix_raiman.png';
+import sikuliOriginal from '../../assets/sikuli_original.png';
+import oculixFramework from '../../assets/oculix_framework.png';
+
+The OculiX Java Framework is a Java layer built on top of [OculiX](https://github.com/oculix-org/Oculix), the visual-automation engine that continues SikuliX (maintained by Raimund Hocke since 2010) and its ancestor Sikuli (Tom Yeh, MIT, 2009). OculiX finds images and text on the screen and acts on them. The framework wraps that engine into a compact Java API — one class you instantiate, one façade you call methods on, six specialised sub-Managers doing the actual work underneath.
+
+## The single class you use
+
+`ScreenOperationsManager`. Instantiate it at the top of your test, then call methods on it.
+
+<CodeWindow title="test.java">
+
+```java
+import com.oculix.framework.managers.ScreenOperationsManager;
+
+ScreenOperationsManager screen = new ScreenOperationsManager();
+
+screen.clickOn("submit.png");
+screen.typeText("hello");
+screen.waitForElement("success.png", 10);
+```
+
+</CodeWindow>
+
+`screen` is a plain field name — call it `screenManager`, `ops`, `s`, or whatever reads best in your codebase. Every example in this documentation uses `screen`.
+
+The constructor initialises OculiX with the framework's tuned SikuliX settings — `MoveMouseDelay = 0`, `WaitScanRate = 15`, `ActionLogs = false`, `InfoLogs = false`, `CheckLastSeen = false`. These values were baked in after real-world CI runs where the defaults produced industrial-grade log volumes and cursor drift that slowed every test by several seconds. You never touch them.
+
+## What ScreenOperationsManager delegates to
+
+Six sub-Managers, each with a single responsibility. They live as `private final` fields inside the façade and are never exposed directly — you always call the corresponding method on `screen` and the façade routes the call.
+
+| Manager | What it owns | Method count |
+|---------|--------------|--------------|
+| ClickManager | Click, double-click, hover, click near an image, click the window's top-right corner, click at the window centre | 8 |
+| TypeManager | Type, type + Enter, paste from clipboard, type into a field located by image | 4 |
+| WaitManager | Wait for an image, assert presence, wait for disappearance, wait for a stable screen, race a list of sprites, hard-fail on reference mismatch | 16 |
+| OCRManager | Wait for text, click on text, detect a label + value on the same row with numeric variant tolerance | 9 |
+| RegionManager | Build a sub-region from an image anchor, scroll and find (image or OCR text), extract text left of an anchor, click a table cell by row identifier + column header | 8 |
+| CaptureManager | Screenshots, red-rectangle highlight, crosshair, annotation banner, stability-aware capture, error post-mortem with sidecar `.txt`, streaming GIF recording | 12 + inner `TestRecorder` |
+
+Two utility components ship alongside the Managers:
+
+- **`PaddleOCRHttpClient`** — a static client that talks to a local PaddleOCR HTTP server on `127.0.0.1:5000`. When `OCRManager` needs to recognise text, it calls this client first; the framework auto-starts the Python server on first use via `paddleocrserver-powered` from pip. Higher accuracy than the OculiX-bundled Tesseract, at the cost of a Python sidecar. Opt-out available via the Maven profile `skip-paddleocr`.
+- **`BaseSelector` + `UISelectors`** — an optional pattern for organising sprite paths as `public static final` fields in one class per page. Supports versioned variants (`login_button.png`, `login_button_v2.png`, `login_button_dark.png`) resolved recursively from a base folder — dropping a fresh capture into the folder is enough to upgrade a test.
+
+## Local screen and remote VNC — same API
+
+Two constructors. From your test code, every method call afterwards is identical whether you target the primary monitor or a remote VNC screen.
+
+<CodeWindow title="Local screen">
+
+```java
+ScreenOperationsManager screen = new ScreenOperationsManager();
+```
+
+</CodeWindow>
+
+<CodeWindow title="Remote VNC">
+
+```java
+String host = "vnc-host.internal";
+int port = 5901;
+int connTimeout = 10;   // seconds — connection to the VNC server
+int timeout = 300;      // seconds — read timeout on the RFB pipe
+
+ScreenOperationsManager screen = new ScreenOperationsManager(host, port, connTimeout, timeout);
+```
+
+</CodeWindow>
+
+<Steps>
+
+1. **The VNC constructor chains into `ScreenOperationsConfig`** — its four-argument super-constructor is what actually opens the connection.
+
+2. **`ScreenOperationsConfig` opens a `VNCScreen`** via OculiX's `VNCScreen.start(host, port, connTimeout, timeout)` — RFB handshake, pixel format negotiation, framebuffer event loop.
+
+3. **The screen is registered on a per-thread `Region` holder** — an `InheritableThreadLocal<Region>` on the abstract base class. Every Manager call reads that holder to know where to click, type, or capture.
+
+4. **Parallel test threads never share a target** — each worker sets its own holder, drives its own VNC screen, no lock, no synchronised block.
+
+5. **Same pattern for Windows RDP and secondary monitors** — bind the target region to the current thread and every Manager call routes there.
+
+</Steps>
+
+## What descends from where
+
+<CardGrid>
+  <Card>
+    <Image src={sikuliOriginal} alt="Sikuli original logo" width={64} height={64} style="display:block;margin:0 0 16px 0" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">Sikuli (Tom Yeh, MIT, 2009)</p>
+    The original screen-scripting research project. UIST 2009 paper, open-source Jython layer over OpenCV.
+  </Card>
+  <Card>
+    <Image src={sikulixRaiman} alt="SikuliX powered by RaiMan" width={64} height={64} style="display:block;margin:0 0 16px 0" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">SikuliX (Raimund Hocke, 2010–2025)</p>
+    Fifteen years of continuous maintenance by the community, ported to modern Java, packaged for OS X / Windows / Linux.
+  </Card>
+  <Card>
+    <Image src={geckoIcon} alt="OculiX gecko" width={64} height={64} style="display:block;margin:0 0 16px 0" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">OculiX (2026)</p>
+    The continuation of SikuliX with a modern Maven layout, Java 17 target, and native embedded Tesseract via Legerix.
+  </Card>
+  <Card>
+    <Image src={oculixFramework} alt="OculiX Java Framework" width={64} height={64} style="display:block;margin:0 0 16px 0" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">OculiX Framework</p>
+    A Manager-based Java wrapper offering a flat façade API, parallel VNC support, an optional PaddleOCR backend, and a selector pattern.
+  </Card>
+</CardGrid>
+
+## What this framework is not
+
+<CardGrid>
+  <Card title="Not a replacement for OculiX" icon="warning">
+    The engine does template matching, OpenCV work, and OCR. The framework only provides cleaner Java seams around it.
+  </Card>
+  <Card title="Not a framework you extend by inheritance" icon="warning">
+    You instantiate one class and call methods on it. Page objects hold a reference to `screen` and delegate — no `extends`, no reaching into private sub-Managers.
+  </Card>
+  <Card title="Not record-and-replay" icon="warning">
+    No training mode, no AI-in-the-loop, no probabilistic step. Every action is a deterministic call to an OculiX primitive.
+  </Card>
+  <Card title="Not a DOM automation tool" icon="warning">
+    The engine sees pixels, not HTML elements. For plain web-only automation, Playwright and Selenium have DOM affordances this framework deliberately ignores.
+  </Card>
+</CardGrid>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="Getting started"
+    description="Maven setup and your first working test."
+    href="/getting-started/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How ScreenOperationsManager, the six sub-Managers, and the per-thread Region model fit together."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade in detail — every method available on screen."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Page-object pattern"
+    description="How to compose screen into page classes for a real test suite."
+    href="/patterns/page-object/"
+  />
+</CardGrid>

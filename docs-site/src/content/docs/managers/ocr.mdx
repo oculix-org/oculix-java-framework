@@ -1,0 +1,439 @@
+---
+title: OCRManager
+description: Wait for text, click on text, detect label/value pairs — every OCR primitive backed by the PaddleOCR HTTP sidecar.
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`OCRManager` owns every text-on-screen operation the framework can perform — waiting for a string to appear, clicking on a recognised word, detecting a label/value pair on the same horizontal band — all routed through the [PaddleOCR HTTP sidecar](/patterns/paddleocr-setup/).
+
+**The eleven methods at a glance:**
+
+- `waitForText(text)` — poll up to 10 s for the text to appear on the active region.
+- `waitForText(text, timeout)` — same, with a custom timeout in seconds.
+- `waitForText(text, timeout, leftHalf)` — restrict the search to the left or right half of the active region.
+- `waitForTextVanish(text, timeoutSeconds)` — wait until the text disappears.
+- `waitForTextAndClick(text, timeout, fullRegion)` — find the text and click it; can split the search left/right.
+- `clickOnText(text)` — one-shot OCR, click the match centre.
+- `detectTextPairInActiveApp(label, value, toleranceY)` — both strings on the same row, within a Y tolerance.
+- `waitForTextInRegion(searchRegion, text)` — OCR inside an explicit `Region`, no clicking.
+- `detectTextAndClick(searchRegion, text)` — OCR inside an explicit `Region`, click the match.
+
+**What this Manager does NOT own:**
+
+- Waiting for an *image* — that's [`WaitManager`](/managers/waiting/).
+- Clicking on an image once located — see [`ClickManager`](/managers/clicking/).
+- Reading text out of a region for assertion purposes — that's `RegionManager.readTextNearImage`.
+
+**When to reach for it:** any time the target has no stable sprite — dynamic labels, server-rendered amounts, localized button captions — but the rendered glyphs are legible. In the DemoBank flow, every balance check and every confirmation banner goes through here.
+
+## How it works under the hood
+
+Every method follows the same round trip: capture a crop, ship it to the OCR sidecar, parse the response.
+
+<Steps>
+
+1. ### Resolve the search zone
+   The Manager calls `screenHolder.get()` for the active `Region`, falling back to `App.focusedWindow()` when VNC mode is off and the holder is unset. For the `(text, timeout, leftHalf)` overload, the zone is sliced in half before capture.
+
+2. ### Capture a PNG crop
+   `Region.getScreen().capture(zone)` produces a `ScreenImage`, which is written to disk under `ScreenOperationsManager.getProjectDir()` as `ocr_<timestamp>.png`. The file is deleted in a `finally` block at the end of the iteration.
+
+3. ### POST to the PaddleOCR sidecar
+   `PaddleOCRHttpClient.recognize(tmpPath)` base64-encodes the PNG and sends it to the local PaddleOCR HTTP server. The server returns a JSON document — a list of `(text, bbox, confidence)` tuples, one per detected text region.
+
+4. ### Filter and match
+   `PaddleOCRHttpClient.findTextCoordinates(json, expectedText)` walks the list, normalises each candidate, and returns the first `[x, y, w, h]` whose text contains the expected string. `null` means no match this iteration.
+
+5. ### Loop or act
+   The polling methods sleep 500 ms and capture again until the timeout. The one-shot methods (`clickOnText`, `detectTextAndClick`) act on the first response and return.
+
+</Steps>
+
+Two side roads diverge from this main shape:
+
+- **`waitForTextInRegion` and `detectTextAndClick` use OculiX's built-in `OCR.readWords`** instead of the HTTP sidecar. They run Tesseract locally on the JVM and skip the round trip — faster, slightly less accurate, useful when the sidecar isn't up.
+- **`detectTextPairInActiveApp` generates value variants** to absorb OCR noise — `"1234"` becomes `"1234,00"`, `"1234.00"`, `"12,34"`, `"12.34"` — then checks each against the recognised strings before comparing Y coordinates.
+
+## Method reference
+
+### `waitForText(String expectedText)`
+
+The default text wait. Polls the active region every 500 ms for up to 10 seconds, asking the PaddleOCR sidecar whether `expectedText` appears anywhere in it. Use this when you want a hard-coded ten-second budget and don't care to tune it per call.
+
+**Parameters**
+
+- `expectedText` — the literal string to search for. Matched as a `String.contains` against the OCR-recognised candidates, after normalisation by the sidecar.
+
+**Returns** `boolean` — `true` if the text appeared within 10 s. `false` if the timeout elapsed without a match. Internal exceptions are swallowed and the loop keeps retrying until the deadline.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void waitForDashboard() {
+    // After clicking Sign in, the dashboard banner takes a moment to render.
+    if (!ocrManager.waitForText("Welcome back, Alice")) {
+        throw new AssertionError("Dashboard greeting never appeared");
+    }
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="The 10-second budget is hard-coded">
+  This overload's timeout is fixed at 10 000 ms. If your screen routinely takes longer to settle, call `waitForText(text, timeout)` with an explicit value instead.
+</Aside>
+
+### `waitForText(String expectedText, int timeout)`
+
+Same polling loop as the no-timeout overload, but you set the deadline. Reach for this when the screen's settling time is genuinely variable — a remote VNC session over a slow link, a server-side report that renders progressively.
+
+**Parameters**
+
+- `expectedText` — the literal string to search for. Same matching rules as the no-timeout overload.
+- `timeout` — wait budget in **seconds**. The loop sleeps 500 ms between attempts, so a `timeout` of `5` gets you about ten OCR round trips.
+
+**Returns** `boolean` — `true` on first match, `false` after `timeout` seconds. Internal exceptions are swallowed.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void waitForTransferSuccess() {
+    // The success banner can take up to 30 s on a heavily-loaded staging server.
+    ocrManager.waitForText("Transfer completed successfully", 30);
+}
+```
+
+</CodeWindow>
+
+Differs from `waitForText(String)` only by accepting a custom timeout. Same matching, same swallowed exceptions, same 500 ms poll interval.
+
+### `waitForText(String expectedText, int timeout, boolean leftHalf)`
+
+Same as the two-arg overload, but the search is restricted to one vertical half of the active region. Use this when the same string can appear on both halves of a split screen — a dual-pane editor, a master-detail layout — and you only care about one side.
+
+**Parameters**
+
+- `expectedText` — the literal string to search for.
+- `timeout` — wait budget in **seconds**.
+- `leftHalf` — `true` to search only the left half of the active region, `false` to search only the right half. The screenshot is cropped to `(zone.getW() / 2)` width before being shipped to the sidecar.
+
+**Returns** `boolean` — `true` on first match within the chosen half. `false` after `timeout` seconds.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void waitForLeftPaneStatement() {
+    // DemoBank's statement view shows a list on the left, preview on the right.
+    // Both panes render the same date header — we want the left list's one.
+    ocrManager.waitForText("April 2026", 15, true);
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Falls back to the focused window">
+  Unlike the other overloads, this one falls back to `App.focusedWindow()` when `screenHolder.get()` is null. If you're running headless and no window is focused, the loop just keeps sleeping until the timeout.
+</Aside>
+
+### `waitForTextVanish(String text, int timeoutSeconds)`
+
+The inverse of `waitForText`. Polls every 500 ms by calling `waitForText(text, 1)` and returns as soon as the inner call fails to find the text. Useful for waiting on spinners, loading overlays, transient error banners.
+
+**Parameters**
+
+- `text` — the literal string expected to disappear.
+- `timeoutSeconds` — total wait budget in **seconds** before giving up.
+
+**Returns** `boolean` — `true` if the text was gone within the budget. `false` if it was still on screen at the deadline.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void confirmTransfer() {
+    clickManager.clickOn("confirm_button.png");
+    // Wait for the "Processing…" overlay to clear before checking the result.
+    ocrManager.waitForTextVanish("Processing", 20);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Each iteration costs one full OCR round trip">
+  The inner `waitForText(text, 1)` runs a one-second poll that itself may capture two PNGs and call the sidecar twice. A long `timeoutSeconds` value here is expensive — keep it under 30 s unless you really need it.
+</Aside>
+
+### `waitForTextAndClick(String targetText, int timeout, boolean fullRegion)`
+
+OCR the active region (or one half at a time), find the target string, click its centre. The `fullRegion` flag toggles between scanning the whole region in one shot and scanning left-half-then-right-half — useful on ultra-wide screens where one big OCR pass is slower than two halved ones.
+
+**Parameters**
+
+- `targetText` — the literal string to find and click.
+- `timeout` — unused in the current implementation; carried for signature compatibility with `waitForText`.
+- `fullRegion` — `true` to OCR the whole region, `false` to split it in half and try left then right.
+
+**Returns** `boolean` — `true` if the text was found and the click dispatched. `false` if neither half found the text or `screenHolder.get()` returned `null`.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void openCheckingAccount() {
+    // The accounts list has no stable image — names are server-rendered.
+    // OCR the right pane, click the checking-account row.
+    ocrManager.waitForTextAndClick("Checking", 5, false);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="`timeout` is currently ignored">
+  The parameter is read by `waitForText`-shaped callers but the body doesn't loop — it makes a single pass. Treat this as a one-shot OCR-and-click, not a polling wait.
+</Aside>
+
+### `clickOnText(String expectedText)`
+
+One-shot OCR of the active region, then click the centre of the first match. No polling, no retry — captures once, ships to the sidecar, dispatches the click on success.
+
+**Parameters**
+
+- `expectedText` — the literal string to find. Matched against the sidecar's normalised output.
+
+**Returns** `boolean` — `true` if the OCR returned coordinates and the click was dispatched. `false` on any exception or no match.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void selectSavingsAccount() {
+    // The accounts dropdown was just opened — we know "Savings" is on screen.
+    // No need to poll, OCR once and click.
+    ocrManager.clickOnText("Savings");
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Use this only when you know the text is already there">
+  No polling means no resilience to screen-settling latency. If the text might not be ready yet, prefer `waitForTextAndClick` so you get one OCR round trip per 500 ms instead of a single shot that may miss.
+</Aside>
+
+### `detectTextPairInActiveApp(String label, String value, double toleranceY)`
+
+Detect two OCR-recognised strings on the same horizontal band of the active app. Useful when the screen shows `Label: 1234.56` and you want to assert the pair, not just one or the other. The method generates plausible variants of the value (decimal separators, padded forms, cents-to-units) to absorb OCR noise, then checks each pair's Y-coordinate distance against `toleranceY`.
+
+**Parameters**
+
+- `label` — anchor text, typically a static row label like `"Balance"`.
+- `value` — the paired value, typically dynamic like `"1234.56"` or `"50"`. Variants are auto-generated to handle `1234,00`, `1234.00`, `12,34`, and similar OCR-induced ambiguity.
+- `toleranceY` — maximum vertical pixel distance between the label's and value's bounding boxes to count them as the same row. `8.0` to `15.0` is a sensible range for body text; larger values for sparse layouts.
+
+**Returns** `boolean` — `true` if a label/value pair was found within 10 seconds with `deltaY <= toleranceY`. `false` if the polling timed out.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void assertCheckingBalance() {
+    // The balance row reads: "Checking    1 234,56"
+    // We don't capture the value as an image — it changes every test.
+    boolean ok = ocrManager.detectTextPairInActiveApp(
+        "Checking", "1234.56", 12.0);
+    if (!ok) throw new AssertionError("Checking balance mismatch");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Variants are numeric-only">
+  The variant generator handles decimal separators and cents-to-units conversion, but nothing else. Don't expect it to absorb language-specific quirks like `"1,234.56"` vs `"1.234,56"` thousands separators — strip those yourself before calling.
+</Aside>
+
+### `waitForTextInRegion(Region searchRegion, String targetText)`
+
+OCR a caller-supplied `Region` and report whether the text appears. Uses OculiX's local Tesseract (`OCR.readWords`) instead of the HTTP sidecar — faster for small regions, no network dependency. Highlights the match briefly before returning.
+
+**Parameters**
+
+- `searchRegion` — the `Region` to OCR. Usually obtained from `RegionManager.subRegion(...)` or constructed directly with `new Region(x, y, w, h)`. `null` logs an error and returns `false`.
+- `targetText` — the literal string to find. Matched as `String.contains` after normalisation by `ScreenOperationsManager.normalizeText`.
+
+**Returns** `boolean` — `true` on the first match. `false` if no candidate word contained the target. Exceptions are caught and logged.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void confirmStatementHeader() {
+    // We know the header lives in the top 80 pixels of the active region.
+    Region header = new Region(base.getX(), base.getY(), base.getW(), 80);
+    if (!ocrManager.waitForTextInRegion(header, "Monthly Statement")) {
+        throw new AssertionError("Header missing");
+    }
+}
+```
+
+</CodeWindow>
+
+Differs from `waitForText(String)` by accepting an explicit region and by using local Tesseract instead of the HTTP sidecar. Single-pass, not polling.
+
+### `detectTextAndClick(Region searchRegion, String targetText)`
+
+Same as `waitForTextInRegion`, but on a match the method also clicks the centre of the recognised word's bounding box. The one-call equivalent of *"OCR this strip, click the link in it"*.
+
+**Parameters**
+
+- `searchRegion` — the `Region` to OCR. `null` logs an error and returns `false`.
+- `targetText` — the literal string to find and click.
+
+**Returns** `boolean` — `true` if the text was found and clicked. `false` otherwise.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void openAccountByName(String accountName) {
+    // The accounts list sits in the lower 60 % of the dashboard.
+    Region list = new Region(
+        base.getX(), base.getY() + base.getH() * 4 / 10,
+        base.getW(), base.getH() * 6 / 10);
+    ocrManager.detectTextAndClick(list, accountName);
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="It's a single click">
+  Unlike `ClickManager.clickNearImage`, which double-clicks, this method calls `Region.click()` — single left-click on the text's bounding-box centre. Use it for links, table rows, and other single-click targets.
+</Aside>
+
+## Killer features
+
+### `waitForText` — the workhorse OCR poll
+
+Most flows don't need image sprites for every assertion — they just need to know that *"Transfer completed successfully"* appeared somewhere on the screen. The polling overloads of `waitForText` are the one-line answer to that question, with three knobs: a default 10-second budget, a custom timeout, and an optional left-or-right-half restriction for split-screen layouts.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+class TransferPage extends ScreenOperationsConfig {
+
+    void executeTransfer(String amountEuros) {
+        clickManager.clickAndTypeNearImage(
+            "amount_label.png", amountEuros, 0.85, 120, "right");
+        clickManager.clickOn("confirm_button.png");
+
+        // The success banner lives in the right pane on DemoBank.
+        // Restrict OCR to the right half to avoid the busy left sidebar.
+        boolean ok = ocrManager.waitForText(
+            "Transfer completed successfully", 30, false);
+
+        if (!ok) throw new AssertionError("Transfer did not succeed in 30 s");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Server-rendered text is the most volatile thing on a banking screen — locale, theme, account-holder name. Capturing it as a sprite is fragile per-locale and per-theme. OCR-by-string is locale-aware out of the box and immune to theme drift, at the cost of one HTTP round trip per 500 ms.
+
+**Which OculiX primitive makes it possible.** `Region.getScreen().capture(zone)` produces the `ScreenImage`, `ScreenImage.save(parent, name)` writes the PNG, and `PaddleOCRHttpClient.recognize(path)` ships it to the sidecar. The Manager's value-add is the polling loop, the temp-file lifecycle, and the half-region crop.
+
+### `detectTextPairInActiveApp` — label and value on the same row
+
+The hardest OCR question on a tabular screen isn't *"is this string present?"* — it's *"is this value next to that label?"*. A balance of `1234,56` somewhere on screen proves nothing; a balance of `1234,56` on the same row as the label `Checking` is a real assertion. `detectTextPairInActiveApp` packages that pair-wise check with built-in tolerance for OCR noise.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+class AccountsPage extends ScreenOperationsConfig {
+
+    void assertBalances(String checking, String savings) {
+        // OCR may read "1 234,56", "1234.56", or even "1234" depending on
+        // font rendering. detectTextPairInActiveApp generates all of those.
+        boolean checkingOk = ocrManager.detectTextPairInActiveApp(
+            "Checking", checking, 12.0);
+        boolean savingsOk  = ocrManager.detectTextPairInActiveApp(
+            "Savings",  savings,  12.0);
+
+        if (!checkingOk) throw new AssertionError("Checking row mismatch");
+        if (!savingsOk)  throw new AssertionError("Savings row mismatch");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Standalone text matches are noisy on data-dense screens — the same digits can appear in three places. Pair-wise matching with a Y tolerance turns OCR into a row-aware assertion engine, which is what tabular screens actually need.
+
+**Which OculiX primitive makes it possible.** `PaddleOCRHttpClient.findAllTextCoordinates(json, text)` returns every bounding box for a given string, not just the first. The Manager combines that with its own variant generator (`generateValueVariants`) and a Y-distance check to identify matching pairs.
+
+### `detectTextAndClick` — OCR plus click in one call
+
+Once you've found the text, you nearly always want to click it. The `detectTextAndClick` overload that takes a `Region` collapses what would otherwise be two calls — `waitForTextInRegion` then a manually-computed `Region.click()` — into one method, and dispatches the click on the bounding-box centre that the OCR engine just returned.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+class StatementPage extends ScreenOperationsConfig {
+
+    void downloadStatementByMonth(String month) {
+        // The statements list is a vertical strip on the left.
+        Region list = new Region(
+            base.getX(), base.getY(), base.getW() / 3, base.getH());
+
+        boolean clicked = ocrManager.detectTextAndClick(list, month);
+        if (!clicked) {
+            throw new AssertionError(
+                "Month '" + month + "' not in the statements list");
+        }
+        // Download dialog should now be up.
+        clickManager.clickOn("download_button.png");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Two-step *find-then-act* code is a classic source of off-by-one bugs — the find returns coordinates, but the caller's click target is computed by hand from those coordinates and may drift. Fusing the two into one method removes the seam where the bug lives.
+
+**Which OculiX primitive makes it possible.** `OCR.readWords(region, options)` (the local Tesseract path) returns `Match` objects that already expose `.getRect()`. The Manager turns that rectangle into a `Region`, highlights it, and calls `Region.click()` — three lines that would be ten in user code.
+
+## Pitfalls
+
+<Aside type="caution" title="The PaddleOCR sidecar must be up">
+  Every method except `waitForTextInRegion` and `detectTextAndClick` depends on a reachable `PaddleOCRHttpClient` endpoint. If the sidecar is down, the methods silently swallow the connection exception and keep polling — so a hung test usually means *"check the sidecar"* before *"check the screen"*. See [PaddleOCR setup](/patterns/paddleocr-setup/) for the deployment recipe.
+</Aside>
+
+<Aside type="caution" title="Temp PNGs accumulate on crash">
+  Each iteration writes `ocr_<timestamp>.png` to `getProjectDir()` and deletes it in a `finally` block. A JVM crash mid-iteration leaves the file behind. The accumulation is harmless but ugly — add a `*.png` cleanup to your CI's post-run step if the project dir is shared between builds.
+</Aside>
+
+<Aside type="caution" title="`waitForTextAndClick` does not actually loop on `timeout`">
+  Despite the parameter name, the body makes a single OCR pass. If the text isn't there on the first attempt the method returns `false`. Either pre-wait with `waitForText` or wrap the call in your own polling loop.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="WaitManager"
+    description="The image-based equivalent of OCRManager — wait for, assert, disappear."
+    href="/managers/waiting/"
+  />
+  <LinkCard
+    title="ClickManager"
+    description="The pure-image click counterpart. Combine with OCRManager when only one half of the target has a stable sprite."
+    href="/managers/clicking/"
+  />
+  <LinkCard
+    title="PaddleOCR setup"
+    description="How to deploy the HTTP sidecar that powers the polling-OCR methods."
+    href="/patterns/paddleocr-setup/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How OCRManager reads its target Region from ScreenOperationsConfig's ThreadLocal."
+    href="/architecture/"
+  />
+</CardGrid>

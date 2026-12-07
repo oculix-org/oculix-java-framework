@@ -1,0 +1,239 @@
+---
+title: Page-object pattern
+description: How to structure a real test suite around ScreenOperationsManager via composition, with the sm façade as the single entry point.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, FileTree } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+The Page Object pattern captures each screen of your application into its own class, keeps the visual references (PNG sprites, expected texts) alongside that class, and exposes intent-level methods (`enterCredentials`, `submitTransfer`) rather than raw click/type sequences.
+
+The framework's model is **composition, not inheritance**. Each page holds a reference to a `ScreenOperationsManager` (the `sm` façade) and delegates every UI action to it. This is what the README of the framework demonstrates from the very first example.
+
+## Anatomy of a page class
+
+<CodeWindow title="LoginPage.java">
+
+```java
+package com.example.pages;
+
+import com.oculix.framework.managers.ScreenOperationsManager;
+
+public class LoginPage {
+
+    private final ScreenOperationsManager sm;
+
+    // Sprite paths — resolved relative to the project image base or absolute.
+    private static final String USERNAME  = "login/username_field.png";
+    private static final String PASSWORD  = "login/password_field.png";
+    private static final String SUBMIT    = "login/submit_button.png";
+    private static final String DASHBOARD = "dashboard/logo.png";
+
+    public LoginPage(ScreenOperationsManager sm) {
+        this.sm = sm;
+    }
+
+    /** Fill credentials, submit, wait for the dashboard. */
+    public boolean loginAs(String user, String pass) {
+        sm.clickOn(USERNAME);
+        sm.typeText(user);
+        sm.clickOn(PASSWORD);
+        sm.typeTextWithEnter(pass);
+        return sm.waitForElement(DASHBOARD, 10);
+    }
+
+    /** Silent probe — is the cookie banner visible right now? */
+    public boolean cookieBannerShown() {
+        return sm.waitForElement("shared/cookie_dismiss.png", 2, /*silentMode=*/true);
+    }
+}
+```
+
+</CodeWindow>
+
+Two things to note:
+
+- The page **does not extend** `ScreenOperationsConfig` or `ScreenOperationsManager`. It receives an `sm` reference in the constructor and delegates every visual action to it. The framework's Managers are `private final` inside `ScreenOperationsManager` and are **not accessible** to external classes — the façade methods (`sm.clickOn`, `sm.typeText`, `sm.waitForElement`, …) are the only public entry point
+- Sprite paths are constants at the top. A refactor that renames `submit_button.png` is a one-line diff
+
+## Composing pages into a test scenario
+
+<CodeWindow title="TransferFlowTest.java">
+
+```java
+package com.example;
+
+import com.example.pages.*;
+import com.oculix.framework.managers.ScreenOperationsManager;
+import org.junit.jupiter.api.Test;
+
+class TransferFlowTest {
+
+    @Test
+    void aliceCanTransferBetweenCheckingAndSavings() {
+        ScreenOperationsManager sm = new ScreenOperationsManager();
+        LoginPage login = new LoginPage(sm);
+        DashboardPage dashboard = new DashboardPage(sm);
+        TransferPage transfer = new TransferPage(sm);
+
+        if (!login.loginAs("alice@demobank.test", "S3cret!")) {
+            throw new AssertionError("Login did not reach dashboard");
+        }
+
+        dashboard.openTransfers();
+
+        boolean ok = transfer.transfer("Checking", "Savings", "129.90", "Groceries");
+        if (!ok) {
+            throw new AssertionError("Transfer did not reach success");
+        }
+    }
+}
+```
+
+</CodeWindow>
+
+One `ScreenOperationsManager` is constructed once at the top of the test, then shared with every page as they are instantiated. The test file has zero sprite path, zero raw call to a sub-Manager, zero coordinate — just user-story-level intent.
+
+## Directory layout that just works
+
+The framework does not force a directory structure — this one falls out of the pattern naturally and works with the auto-detected project root (the `.prj` marker file).
+
+<FileTree>
+- your-project/
+  - `.prj`     ← empty marker file; auto-detected by walking up the tree
+  - pom.xml
+  - src/
+    - main/
+      - java/
+        - com/example/
+          - pages/
+            - LoginPage.java
+            - DashboardPage.java
+            - TransferPage.java
+    - test/
+      - java/
+        - com/example/
+          - LoginTest.java
+          - TransferFlowTest.java
+      - resources/
+        - login/
+          - username_field.png
+          - password_field.png
+          - submit_button.png
+        - dashboard/
+          - logo.png
+        - transfer/
+          - amount_field.png
+          - confirm_button.png
+        - shared/
+          - cookie_dismiss.png
+</FileTree>
+
+Each page has its own PNG folder next to it under `src/test/resources/`. A stranger opening the project sees at a glance that `login/` sprites go with `LoginPage`, `transfer/` sprites with `TransferPage`.
+
+**The `.prj` marker file** is an empty file at the project root that the framework's `RunConfiguration.detectProjectDir()` walks up the file tree to find. It anchors relative sprite path resolution and defines the `Logs/` and `Reports/` folder locations. Create it once, forget about it.
+
+## The sm façade
+
+Every method on `ScreenOperationsManager` is a delegate to the correct sub-Manager. From the page's point of view, everything reads the same shape:
+
+| Category | Delegated to |
+|----------|--------------|
+| `sm.clickOn`, `sm.doubleClickOn`, `sm.hoverOn`, `sm.clickNearImage`, `sm.clickTopRightOfImage`, `sm.clickAndTypeNearImage` | [ClickManager](/managers/clicking/) |
+| `sm.typeText`, `sm.typeTextWithEnter`, `sm.pasteText`, `sm.insertText` | [TypeManager](/managers/typing/) |
+| `sm.waitForElement`, `sm.waitForAllImages`, `sm.waitForScreenStable`, `sm.waitForImageToDisappear`, `sm.assertElementPresent`, `sm.validateFinalVisualState` (17 methods) | [WaitManager](/managers/waiting/) |
+| `sm.waitForText`, `sm.waitForTextVanish`, `sm.clickOnText`, `sm.detectTextPairInActiveApp`, `sm.waitForTextInRegion` | [OCRManager](/managers/ocr/) |
+| `sm.findRegionBelow`, `sm.performScrollAndFind`, `sm.performScrollAndFindText`, `sm.extractTextNearImage`, `sm.clickOnInputByRowAndColumn` | [RegionManager](/managers/regions/) |
+| `sm.captureFullScreen`, `sm.captureRegion`, `sm.captureWithHighlight`, `sm.captureWithAnnotation`, `sm.captureUntilStable`, `sm.captureOnError`, `sm.startRecording`, `sm.captureToBase64` | [CaptureManager](/managers/captures/) |
+
+The pages never see the sub-Managers directly. They see one façade with a flat API — which is exactly what a Page Object pattern wants.
+
+## Anti-patterns to avoid
+
+<Aside type="caution" title="Don't share sprite files across pages">
+  Reusing `login/submit_button.png` in `TransferPage` for its Confirm button seems economical — until the Login page redesigns its button and every unrelated test breaks. **One sprite per visual context**. Duplicate the PNG if you must, and keep each page self-contained.
+</Aside>
+
+<Aside type="caution" title="Don't leak raw sm calls into the test file">
+  A test that reads `sm.clickOn("submit.png")` has leaked the visual detail out of its page. Every scenario using that sprite path needs updating on refactor. Wrap it in a page method instead — `loginPage.submitCredentials()`.
+</Aside>
+
+<Aside type="caution" title="Don't inherit from ScreenOperationsConfig just to reach the Managers">
+  The sub-Managers are `private final` inside `ScreenOperationsManager` and are not visible to external classes even via inheritance. Inheriting from `ScreenOperationsConfig` only exposes the `protected static screenHolder` field — useful for parallel-VNC or cross-device flows, but not a way to reach `clickManager` / `typeManager` / etc. Use the `sm` façade.
+</Aside>
+
+<Aside type="caution" title="Don't hardcode timeouts inside pages">
+  `sm.waitForElement("login.png", 10)` inside a page hides a magic number. Read the timeout from `com.oculix.framework.config.ScreenOperationsConfig.RunConfiguration.getTimeOut()` (backed by the `TIMEOUT` env var or `-Dtimeout` sysprop) or from a page-level constant that documents *why* it is 10 seconds.
+</Aside>
+
+<Aside type="caution" title="Don't call OculiX primitives directly from pages">
+  Bypassing the façade to call `new Region(x, y, w, h).find(...)` breaks parallel-session isolation. The `ThreadLocal<Region>` model only works when routing goes through the sub-Managers (via the façade). Reach for OculiX primitives inside a Manager, never inside a page.
+</Aside>
+
+## Common composable helpers
+
+Two patterns you will reach for repeatedly. Save them as protected methods on a page superclass if they show up in more than a few pages.
+
+<CodeWindow title="BasePage.java">
+
+```java
+package com.example.pages;
+
+import com.oculix.framework.managers.ScreenOperationsManager;
+
+/** Optional superclass factoring cross-cutting page helpers. */
+public abstract class BasePage {
+
+    protected final ScreenOperationsManager sm;
+
+    protected BasePage(ScreenOperationsManager sm) {
+        this.sm = sm;
+    }
+
+    /** Silent probe + dismiss for optional overlays (cookies, session expired). */
+    protected void dismissIfPresent(String spritePath, int timeoutSeconds) {
+        if (sm.waitForElement(spritePath, timeoutSeconds, /*silentMode=*/true)) {
+            sm.clickOn(spritePath);
+        }
+    }
+
+    /** Wait for the page to be visually settled before proceeding. */
+    protected void waitForPageStable(int stableMs, int maxMs) {
+        sm.waitForScreenStable(stableMs, maxMs);
+    }
+}
+```
+
+</CodeWindow>
+
+Every page that needs those helpers extends `BasePage(sm)` instead of implementing them repeatedly. Composition + a thin abstract superclass — no framework inheritance required.
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade exposed to your pages as sm — every method available in one flat surface."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Parallel VNC sessions"
+    description="How to run multiple pages in parallel against remote screens without shared state."
+    href="/patterns/parallel-vnc/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How ScreenOperationsConfig, the ThreadLocal<Region>, and the tuned SikuliX settings fit together under the façade."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Cookbook"
+    description="Standalone recipes for the common flows — login, table cell click, scroll to text, GIF recording, post-mortem, parallel VNC."
+    href="/reference/cookbook/"
+  />
+</CardGrid>

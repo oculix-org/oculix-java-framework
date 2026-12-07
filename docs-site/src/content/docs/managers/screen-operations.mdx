@@ -1,0 +1,1747 @@
+---
+title: ScreenOperationsManager
+description: The façade — one entry point, every Manager method, plus the utilities that only make sense at this level.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`ScreenOperationsManager` is the **façade** — one object that exposes every public method of the six specialised Managers, plus a small set of utilities that only make sense at the façade level.
+
+**At a glance — what it exposes:**
+
+- **7 click delegations** — `clickOn`, `doubleClickOn`, `hoverOn`, `clickNearImage`, `clickAndTypeNearImage`, `clickTopRightOfImage`, `clickOnWindowCenter`.
+- **4 type delegations** — `typeText`, `typeTextWithEnter`, `pasteText`, `insertText`.
+- **16 wait delegations** — `waitForElement` (×3 overloads), `waitForElementWithSimilarity` (×2), `waitForAllImages`, `waitUntilElementVisibleAndClick`, `waitForImageToDisappear` (×2), `waitForScreenStable`, `verifyImagePresence`, `verifyImageNotPresent`, `assertElementPresent` (×3), `validateFinalVisualState`.
+- **12 OCR delegations** — `waitForText` (×3), `waitForTextVanish`, `waitForTextAndClick`, `clickOnText`, `detectTextPairInActiveApp`, `waitForTextInRegion`, `detectTextAndClick`, `waitForTextLTSM` (×2).
+- **8 region delegations** — `findRegionBelow`, `validateRegion`, `performScrollAndFind` (×2), `performScrollAndFindText`, `scrollVerticallyFromLeft`, `extractTextNearImage`, `clickOnInputByRowAndColumn`.
+- **4 capture delegations** — `captureScreen`, `logInfo`, `logError`, `showAutoClosingPopup`.
+- **Façade-only utilities** — `postClickDelay`, `normalizeText`, `clearTextCache`, `markStepAsEmpty`, `setFastDragDelays`, `ScreenClick`, plus the nested `KeywordUtil` logger.
+
+**What this Manager does NOT own:**
+
+- The actual click / type / wait / OCR / region / capture logic — that lives in the six [specialised Managers](/architecture/#the-seven-managers).
+- The `ThreadLocal<Region>` state — held by [`ScreenOperationsConfig`](/architecture/#screenoperationsconfig--the-parent-class).
+- Project-path resolution — handled by `RunConfiguration` on the parent class.
+
+**When to reach for it:** when a DemoBank test class wants to call everything from one object instead of holding seven references — `screenOperationsManager.clickOn(...)` over `clickManager.clickOn(...)`. Both styles are first-class.
+
+## How it works under the hood
+
+The façade is intentionally boring. It extends `ScreenOperationsConfig`, instantiates the six specialised Managers in its constructor, and forwards every delegated call to the right one. There is no caching, no telemetry, no policy layer between your call and the underlying Manager.
+
+<Steps>
+
+1. ### The constructor wires the six Managers
+   The default constructor (and the four-arg VNC constructor) instantiate `ClickManager`, `TypeManager`, `WaitManager`, `OCRManager`, `RegionManager`, and `CaptureManager`, in that order, passing the inherited `screenHolder` and the highlight delay. Each Manager keeps its own reference; the façade only holds the field.
+
+2. ### Delegations are one-liners
+   `clickOn(String)` is literally `clickManager.clickOn(imagePath)`. Same for the other ~50 methods. The JVM inlines the call site for free; the indirection has no measurable cost.
+
+3. ### Utilities live here because nowhere else fits
+   `postClickDelay`, `normalizeText`, `clearTextCache`, `markStepAsEmpty`, `setFastDragDelays`, the nested `KeywordUtil` logger — these are cross-Manager concerns. Putting them on the façade keeps them discoverable without polluting the six specialised classes.
+
+4. ### `ScreenClick(focusedApp)` is the one outlier
+   It uses OculiX's `App.focus(...)` to find a window by title and click its centre. It does not delegate because it does not fit cleanly in any specialised Manager — it touches `App`, `Region`, and click in one shot.
+
+</Steps>
+
+<Aside type="note" title="Why a façade, not a god-class">
+  The façade gives you the convenience of one entry point without forcing the six Managers to merge. Tests that need terseness use the façade; page-object code that reads better with verbs grouped by nouns (`clickManager.clickOn`, `typeManager.typeText`) uses the specialised Managers. Both end up at the same OculiX primitive.
+</Aside>
+
+## Method reference
+
+### Click delegations
+
+#### `clickOn(String imagePath)`
+
+Locate the sprite on the active region and click its centre. The default click verb for DemoBank — used dozens of times per scenario for buttons, links, and field activators.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite, resolved against the project's image bundle (typically `src/test/resources/`).
+
+**Returns** `void` — Nothing. The click is fire-and-forget; failure to find the image raises a `FindFailed` from OculiX.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void clickSignIn() {
+    screenOperationsManager.clickOn("login_button.png");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.clickOn(String)`](/managers/clicking/#clickonstring-imagepath) — the same method documented at its source.
+
+#### `clickOn(String imagePath, double similarity)`
+
+Click variant with an explicit similarity threshold. Useful when DemoBank's `confirm_button.png` looks slightly different per theme (light vs. dark mode) and the default threshold drops to 0.85 honestly.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `similarity` — practical range `0.7` (forgiving) to `0.99` (pixel-strict). Default everywhere else in the framework is `0.99`.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void confirmTransfer() {
+    // Confirm button anti-aliases differently in dark mode.
+    screenOperationsManager.clickOn("confirm_button.png", 0.85);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.clickOn(String, double)`](/managers/clicking/#clickonstring-imagepath-double-similarity) — the same method documented at its source.
+
+#### `doubleClickOn(String imagePath)`
+
+Double-click the sprite. Used on DemoBank's `checking_account_row.png` to drill into the account detail view.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void openChecking() {
+    screenOperationsManager.doubleClickOn("checking_account_row.png");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.doubleClickOn(String)`](/managers/clicking/#doubleclickonstring-imagepath) — the same method documented at its source.
+
+#### `hoverOn(String imagePath)`
+
+Move the cursor onto the sprite without clicking. Reveals DemoBank's tooltip on `balance_label.png` so the OCR reader can capture the exact balance string.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void revealBalanceTooltip() {
+    screenOperationsManager.hoverOn("balance_label.png");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.hoverOn(String)`](/managers/clicking/#hoveronstring-imagepath) — the same method documented at its source.
+
+#### `clickTopRightOfImage()`
+
+Click the top-right corner of the most-recently-matched image — typically a close button on a popup or modal.
+
+**Parameters** None.
+
+**Returns** `boolean` — `true` if a previous match exists and the corner click was dispatched, `false` if there is no match to anchor against.
+
+**Throws** `Exception` — propagated from the underlying region lookup.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void dismissPopup() throws Exception {
+    if (screenOperationsManager.verifyImagePresence("popup_dialog_ok.png", 0.9)) {
+        screenOperationsManager.clickTopRightOfImage();
+    }
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.clickTopRightOfImage()`](/managers/clicking/#clicktoprightofimage) — the same method documented at its source.
+
+#### `clickNearImage(String imagePath, double similarity, int offset, String direction)`
+
+Click at a pixel offset from a found image in one of `"left"`, `"right"`, `"above"`, `"below"`. Used to click DemoBank's `amount_field.png` which sits 40 pixels right of `amount_label.png`.
+
+**Parameters**
+
+- `imagePath` — path to the anchor PNG sprite.
+- `similarity` — threshold for the anchor match.
+- `offset` — pixel offset from the anchor.
+- `direction` — `"left"`, `"right"`, `"above"`, `"below"`.
+
+**Returns** `boolean` — `true` if the anchor was found and the offset click was dispatched, `false` otherwise.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void clickAmountFieldNextToLabel() {
+    screenOperationsManager.clickNearImage(
+        "amount_label.png", 0.95, 40, "right");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.clickNearImage(...)`](/managers/clicking/#clicknearimagestring-imagepath-double-similarity-int-offset-string-direction) — the same method documented at its source.
+
+#### `clickAndTypeNearImage(String imagePath, String text, double similarity, int offset, String direction)`
+
+Click at an offset from an anchor and immediately type. One-shot version of `clickNearImage` + `typeText` for label-and-field layouts where you don't want to capture the field sprite separately.
+
+**Parameters**
+
+- `imagePath` — path to the anchor PNG.
+- `text` — string to type after the click.
+- `similarity` — threshold for the anchor match.
+- `offset` — pixel offset.
+- `direction` — `"left"`, `"right"`, `"above"`, `"below"`.
+
+**Returns** `boolean` — `true` on success, `false` if the anchor was not found.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void enterAmountNextToLabel() {
+    screenOperationsManager.clickAndTypeNearImage(
+        "amount_label.png", "50.00", 0.95, 40, "right");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`ClickManager.clickAndTypeNearImage(...)`](/managers/clicking/#clickandtypenearimagestring-imagepath-string-text-double-similarity-int-offset-string-direction) — the same method documented at its source.
+
+#### `clickOnWindowCenter()`
+
+Static utility — click the geometric centre of the active region. Reclaims focus on DemoBank's modal popups that lose keyboard focus to a stray click.
+
+**Parameters** None.
+
+**Returns** `void` — Nothing. Failures are logged but swallowed.
+
+**Throws** `Exception` — propagated only if the underlying `Region.click` raises one.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void reclaimFocus() throws Exception {
+    ScreenOperationsManager.clickOnWindowCenter();
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Static, not delegated">
+  This one is `static` on the façade and reads `screenHolder.get()` directly. It does not route through `ClickManager`. The behaviour is documented at the façade for that reason.
+</Aside>
+
+### Type delegations
+
+#### `typeText(String text)`
+
+Type a string at the current keyboard focus. The everyday workhorse for filling DemoBank's `username_field.png` and `password_field.png`.
+
+**Parameters**
+
+- `text` — the string to type.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void enterUsername() {
+    screenOperationsManager.clickOn("username_field.png");
+    screenOperationsManager.typeText("alice@demobank.test");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`TypeManager.typeText(String)`](/managers/typing/#typetextstring-text) — the same method documented at its source.
+
+#### `typeTextWithEnter(String text)`
+
+Type a string and press Enter. One call, no follow-up `Key.ENTER` ceremony. Used on DemoBank's quick-search bar where Enter triggers the submit.
+
+**Parameters**
+
+- `text` — the string to type before Enter.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void searchByDate() {
+    screenOperationsManager.clickOn("statement_link.png");
+    screenOperationsManager.typeTextWithEnter("2026-05");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`TypeManager.typeTextWithEnter(String)`](/managers/typing/#typetextwithenterstring-text) — the same method documented at its source.
+
+#### `pasteText(String text)`
+
+Put the string on the system clipboard and paste it via Ctrl/Cmd+V. Fast and Unicode-safe for DemoBank's long IBAN strings where per-character typing trips DemoBank's input-validation throttle.
+
+**Parameters**
+
+- `text` — the string to paste.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void pasteIban() {
+    screenOperationsManager.clickOn("amount_field.png");
+    screenOperationsManager.pasteText("FR76 3000 1007 9412 3456 7890 185");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`TypeManager.pasteText(String)`](/managers/typing/#pastetextstring-text) — the same method documented at its source.
+
+#### `insertText(String imagePath, String text)`
+
+Click on a field located by image, then type. Shorthand for the `clickOn` + `typeText` pair when the field sprite is well-defined.
+
+**Parameters**
+
+- `imagePath` — path to the field PNG sprite.
+- `text` — the string to type after the click.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void fillAmount() {
+    screenOperationsManager.insertText("amount_field.png", "50.00");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`TypeManager.insertText(String, String)`](/managers/typing/#inserttextstring-imagepath-string-text) — the same method documented at its source.
+
+### Wait delegations
+
+#### `waitForElement(String imagePath, int timeout)`
+
+Poll for the sprite for up to `timeout` seconds. The most-called Manager method in any real suite — used everywhere DemoBank's UI takes a few hundred milliseconds to render the next screen.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait before giving up.
+
+**Returns** `boolean` — `true` if found in time, `false` if the timeout elapsed.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+boolean dashboardAppeared() {
+    return screenOperationsManager.waitForElement("dashboard_logo.png", 10);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForElement(String, int)`](/managers/waiting/#waitforelementstring-imagepath-int-timeout) — the same method documented at its source.
+
+#### `waitForElement(String imagePath, int timeout, boolean silentMode)`
+
+Same as above with a verbosity switch — when `silentMode` is `true`, the per-poll `[INFO]` lines are suppressed so a 30-second wait does not flood the log.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait.
+- `silentMode` — `true` to silence per-poll logging.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean pdfReady() {
+    return screenOperationsManager.waitForElement(
+        "statement_link.png", 30, true);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForElement(String, int, boolean)`](/managers/waiting/#waitforelementstring-imagepath-int-timeout-boolean-silentmode) — the same method documented at its source.
+
+#### `waitForElement(String imagePath, int timeout, double similarity)`
+
+Wait with an explicit similarity threshold — pairs well with sprites that need a loose match (e.g. `success_message.png` with anti-aliased text).
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait.
+- `similarity` — `0.7` (forgiving) to `0.99` (strict).
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean transferConfirmed() {
+    return screenOperationsManager.waitForElement(
+        "success_message.png", 5, 0.85);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForElement(String, int, double)`](/managers/waiting/#waitforelementstring-imagepath-int-timeout-double-similarity) — the same method documented at its source.
+
+#### `waitForElementWithSimilarity(String imagePath, int timeoutSeconds)`
+
+Same as `waitForElement` but reads the similarity from the global default (`ScreenOperationsConfig.SIMILARITY_THRESHOLD = 0.99`). Use when you want the strict default explicitly named at the call site.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeoutSeconds` — seconds to wait.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+boolean strictDashboard() {
+    return screenOperationsManager.waitForElementWithSimilarity(
+        "dashboard_logo.png", 10);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForElementWithSimilarity(String, int)`](/managers/waiting/#waitforelementwithsimilaritystring-imagepath-int-timeoutseconds) — the same method documented at its source.
+
+#### `waitForElementWithSimilarity(String imagePath, int timeoutSeconds, double similarity)`
+
+Explicit similarity overload of the above — same behaviour, named for readability when both values are non-default.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeoutSeconds` — seconds to wait.
+- `similarity` — `0.7` to `0.99`.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+boolean dashboardLoose() {
+    return screenOperationsManager.waitForElementWithSimilarity(
+        "dashboard_logo.png", 10, 0.85);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForElementWithSimilarity(String, int, double)`](/managers/waiting/#waitforelementwithsimilaritystring-imagepath-int-timeoutseconds-double-similarity) — the same method documented at its source.
+
+#### `waitForAllImages(List<String> imageNames, double timeout, boolean requireAll)`
+
+Wait for a set of sprites in parallel. With `requireAll = true`, returns `true` only if every sprite was found; with `false`, returns as soon as any one is found. Used to detect DemoBank's "either dashboard or error banner" branch.
+
+**Parameters**
+
+- `imageNames` — list of sprite paths.
+- `timeout` — seconds to wait (decimal).
+- `requireAll` — `true` for AND semantics, `false` for OR.
+
+**Returns** `boolean` — depends on `requireAll`.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+boolean loginResolved() {
+    return screenOperationsManager.waitForAllImages(
+        List.of("dashboard_logo.png", "error_banner.png"),
+        10, false);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForAllImages(...)`](/managers/waiting/#waitforallimageslist-images-double-timeout-boolean-requireall) — the same method documented at its source.
+
+#### `waitUntilElementVisibleAndClick(String imagePath, int timeoutSeconds, double similarity)`
+
+Wait for the sprite, then click it as soon as it appears. Saves the `waitFor` + `clickOn` pair on DemoBank's lazy-loading `accounts_link.png`.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeoutSeconds` — seconds to wait.
+- `similarity` — `0.7` to `0.99`.
+
+**Returns** `boolean` — `true` if found and clicked.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+boolean openAccounts() {
+    return screenOperationsManager.waitUntilElementVisibleAndClick(
+        "accounts_link.png", 10, 0.95);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitUntilElementVisibleAndClick(...)`](/managers/waiting/#waituntilelementvisibleandclickstring-imagepath-int-timeoutseconds-double-similarity) — the same method documented at its source.
+
+#### `waitForImageToDisappear(String imagePath, int timeout, double similarity, Region region)`
+
+Wait until the sprite is no longer found inside the given region. Used to confirm DemoBank's `popup_dialog_ok.png` has cleared before reading the next screen.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait.
+- `similarity` — `0.7` to `0.99`.
+- `region` — explicit `Region` to search in.
+
+**Returns** `boolean` — `true` if the sprite is gone in time.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean popupCleared(Region top) {
+    return screenOperationsManager.waitForImageToDisappear(
+        "popup_dialog_ok.png", 15, 0.9, top);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForImageToDisappear(String, int, double, Region)`](/managers/waiting/#waitforimagetodisappearstring-imagepath-int-timeout-double-similarity-region-region) — the same method documented at its source.
+
+#### `waitForImageToDisappear(String imagePath, int timeout, double similarity)`
+
+Same as above but searches the active region (no explicit `Region` argument).
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait.
+- `similarity` — `0.7` to `0.99`.
+
+**Returns** `boolean` — `true` if gone in time.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean popupCleared() {
+    return screenOperationsManager.waitForImageToDisappear(
+        "popup_dialog_ok.png", 15, 0.9);
+}
+```
+
+</CodeWindow>
+
+Differs from the four-arg variant only by the missing explicit region — convenient when the active region is already what you want.
+
+Canonical home: [`WaitManager.waitForImageToDisappear(String, int, double)`](/managers/waiting/#waitforimagetodisappearstring-imagepath-int-timeout-double-similarity) — the same method documented at its source.
+
+#### `waitForScreenStable(int stableTimeMs, int maxWaitMs)`
+
+Wait until consecutive screenshots are pixel-identical for `stableTimeMs`, giving up after `maxWaitMs`. The deterministic answer to "is DemoBank's animation finished yet".
+
+**Parameters**
+
+- `stableTimeMs` — milliseconds of stable pixels required.
+- `maxWaitMs` — milliseconds before giving up.
+
+**Returns** `boolean` — `true` if a stable window was observed in time.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+boolean uiSettled() {
+    return screenOperationsManager.waitForScreenStable(500, 5000);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.waitForScreenStable(int, int)`](/managers/waiting/#waitforscreenstableint-stabletimems-int-maxwaitms) — the same method documented at its source.
+
+#### `verifyImagePresence(String expectedImagePath, double similarity)`
+
+One-shot check (no polling) — is the sprite on screen right now? Used as a guard before triggering DemoBank's next action.
+
+**Parameters**
+
+- `expectedImagePath` — path to the PNG sprite.
+- `similarity` — `0.7` to `0.99`.
+
+**Returns** `boolean` — `true` if visible now.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean statementVisible() {
+    return screenOperationsManager.verifyImagePresence(
+        "statement_link.png", 0.9);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.verifyImagePresence(String, double)`](/managers/waiting/#verifyimagepresencestring-expectedimagepath-double-similarity) — the same method documented at its source.
+
+#### `verifyImageNotPresent(String imagePath)`
+
+Inverse one-shot check — is the sprite absent right now? Used to confirm DemoBank's `error_banner.png` is gone before continuing.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+
+**Returns** `boolean` — `true` if NOT visible now.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+boolean noError() {
+    return screenOperationsManager.verifyImageNotPresent("error_banner.png");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.verifyImageNotPresent(String)`](/managers/waiting/#verifyimagenotpresentstring-imagepath) — the same method documented at its source.
+
+#### `assertElementPresent(String imagePath, int timeout, String errorMessage)`
+
+Wait for the sprite, fail loud if it is not there. Same as `waitForElement` but throws on failure with your custom message — used at DemoBank scenario assertion points.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait.
+- `errorMessage` — string included in the thrown failure.
+
+**Returns** `boolean` — `true` on success (the call throws otherwise).
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void requireSuccess() {
+    screenOperationsManager.assertElementPresent(
+        "success_message.png", 5,
+        "Transfer did not complete within 5 seconds");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.assertElementPresent(String, int, String)`](/managers/waiting/#assertelementpresentstring-imagepath-int-timeout-string-errormessage) — the same method documented at its source.
+
+#### `assertElementPresentWithSimilarity(String imagePath, int timeout, String errorMessage, double similarity)`
+
+Assertion variant with explicit similarity — used when the strict default is wrong for the sprite.
+
+**Parameters**
+
+- `imagePath` — path to the PNG sprite.
+- `timeout` — seconds to wait.
+- `errorMessage` — failure message.
+- `similarity` — `0.7` to `0.99`.
+
+**Returns** `boolean` — `true` on success (throws otherwise).
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void requireSuccessLoose() {
+    screenOperationsManager.assertElementPresentWithSimilarity(
+        "success_message.png", 5,
+        "Transfer success banner missing", 0.85);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.assertElementPresentWithSimilarity(...)`](/managers/waiting/#assertelementpresentwithsimilaritystring-imagepath-int-timeout-string-errormessage-double-similarity) — the same method documented at its source.
+
+#### `assertElementPresent(Pattern pattern, int timeout, String errorMessage)`
+
+Assertion variant that takes a pre-built OculiX `Pattern` instead of a path. Useful when DemoBank reuses the same sprite with three different similarity thresholds across pages and you want to share a single `Pattern` object.
+
+**Parameters**
+
+- `pattern` — pre-built OculiX `Pattern`.
+- `timeout` — seconds to wait.
+- `errorMessage` — failure message.
+
+**Returns** `boolean` — `true` on success (throws otherwise).
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void requireSuccessPattern(Pattern success) {
+    screenOperationsManager.assertElementPresent(
+        success, 5, "Transfer success banner missing");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.assertElementPresent(Pattern, int, String)`](/managers/waiting/#assertelementpresentpattern-pattern-int-timeout-string-errormessage) — the same method documented at its source.
+
+#### `validateFinalVisualState(String scenarioName, String stepName)`
+
+End-of-scenario sanity gate — capture a screenshot, run a checklist of "no error banner / no popup / no spinner", report the verdict. Called at the end of every DemoBank scenario.
+
+**Parameters**
+
+- `scenarioName` — used in the report filename.
+- `stepName` — appended for context.
+
+**Returns** `void` — Nothing. Failure conditions are logged; final pass/fail is reported via `KeywordUtil`.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void closeScenario() {
+    screenOperationsManager.validateFinalVisualState(
+        "transfer_50_eur", "verify_balance");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`WaitManager.validateFinalVisualState(String, String)`](/managers/waiting/#validatefinalvisualstatestring-scenarioname-string-stepname) — the same method documented at its source.
+
+### OCR delegations
+
+#### `waitForText(String expectedText)`
+
+Wait (default timeout) for the OCR backend to read the given text on screen. Used when DemoBank's UI uses a generated string ("Bonjour, Alice — 50,00 € transferred") that you can't capture as a stable PNG.
+
+**Parameters**
+
+- `expectedText` — substring to find via OCR.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean confirmed() {
+    return screenOperationsManager.waitForText("transferred");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForText(String)`](/managers/ocr/#waitfortextstring-expectedtext) — the same method documented at its source.
+
+#### `waitForText(String expectedText, int timeout)`
+
+Wait up to `timeout` seconds for the OCR backend to read the text.
+
+**Parameters**
+
+- `expectedText` — substring to find.
+- `timeout` — seconds to wait.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean confirmedFast() {
+    return screenOperationsManager.waitForText("transferred", 5);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForText(String, int)`](/managers/ocr/#waitfortextstring-expectedtext-int-timeout) — the same method documented at its source.
+
+#### `waitForText(String expectedText, int timeout, boolean leftHalf)`
+
+Wait for OCR text, restricting the search to the left half of the active region when `leftHalf = true`. Cuts OCR latency roughly in half on DemoBank's wide dashboard.
+
+**Parameters**
+
+- `expectedText` — substring to find.
+- `timeout` — seconds to wait.
+- `leftHalf` — `true` to search the left half only.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean headerOk() {
+    return screenOperationsManager.waitForText("Statement", 5, true);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForText(String, int, boolean)`](/managers/ocr/#waitfortextstring-expectedtext-int-timeout-boolean-lefthalf) — the same method documented at its source.
+
+#### `waitForTextVanish(String text, int timeoutSeconds)`
+
+Wait until the OCR backend stops seeing the text — typically used on DemoBank's "Processing..." status that needs to vanish before reading the result.
+
+**Parameters**
+
+- `text` — substring expected to disappear.
+- `timeoutSeconds` — seconds to wait.
+
+**Returns** `boolean` — `true` if gone in time.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean processedAway() {
+    return screenOperationsManager.waitForTextVanish("Processing", 30);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForTextVanish(String, int)`](/managers/ocr/#waitfortextvanishstring-text-int-timeoutseconds) — the same method documented at its source.
+
+#### `waitForTextAndClick(String targetText, int timeout, boolean fullRegion)`
+
+Wait for OCR text and click its centre as soon as it appears. Used when DemoBank's "Continue" link is a styled hyperlink with no stable sprite.
+
+**Parameters**
+
+- `targetText` — substring to find and click.
+- `timeout` — seconds to wait.
+- `fullRegion` — `true` to search the whole active region; `false` for left half.
+
+**Returns** `boolean` — `true` if found and clicked.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean continuePressed() {
+    return screenOperationsManager.waitForTextAndClick("Continue", 10, true);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForTextAndClick(...)`](/managers/ocr/#waitfortextandclickstring-targettext-int-timeout-boolean-fullregion) — the same method documented at its source.
+
+#### `clickOnText(String expectedText)`
+
+One-shot — find the text via OCR right now and click it. No polling, no timeout.
+
+**Parameters**
+
+- `expectedText` — substring to find.
+
+**Returns** `boolean` — `true` if found and clicked.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean openLatest() {
+    return screenOperationsManager.clickOnText("Latest statement");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.clickOnText(String)`](/managers/ocr/#clickontextstring-expectedtext) — the same method documented at its source.
+
+#### `detectTextPairInActiveApp(String reason, String amount, double toleranceY)`
+
+OCR for two strings on the same row (within `toleranceY` pixels vertically). Used to verify "Transfer to savings" pairs with "50,00 €" on the DemoBank confirmation screen.
+
+**Parameters**
+
+- `reason` — first string.
+- `amount` — second string.
+- `toleranceY` — vertical pixel tolerance for "same row".
+
+**Returns** `boolean` — `true` if both are on screen and aligned.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean rowMatches() {
+    return screenOperationsManager.detectTextPairInActiveApp(
+        "Transfer to savings", "50,00 €", 8);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.detectTextPairInActiveApp(...)`](/managers/ocr/#detecttextpairinactiveappstring-reason-string-amount-double-tolerancey) — the same method documented at its source.
+
+#### `waitForTextInRegion(Region searchRegion, String targetText)`
+
+Wait for OCR text constrained to an explicit region — useful when DemoBank's dashboard has the same word in two places and only one is the right one.
+
+**Parameters**
+
+- `searchRegion` — explicit `Region` to OCR.
+- `targetText` — substring to find.
+
+**Returns** `boolean` — `true` if found.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+boolean savingsLabelInTopHalf(Region top) {
+    return screenOperationsManager.waitForTextInRegion(top, "Savings");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForTextInRegion(Region, String)`](/managers/ocr/#waitfortextinregionregion-searchregion-string-targettext) — the same method documented at its source.
+
+#### `detectTextAndClick(Region searchRegion, String targetText)`
+
+OCR within a region, then click the match. Same idea as `waitForTextAndClick` but with no polling and an explicit region.
+
+**Parameters**
+
+- `searchRegion` — explicit `Region` to OCR.
+- `targetText` — substring to find and click.
+
+**Returns** `boolean` — `true` if found and clicked.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+boolean clickSavingsInPanel(Region panel) {
+    return screenOperationsManager.detectTextAndClick(panel, "Savings");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.detectTextAndClick(Region, String)`](/managers/ocr/#detecttextandclickregion-searchregion-string-targettext) — the same method documented at its source.
+
+#### `waitForTextLTSM(String targetText, int timeout, boolean fullRegion)`
+
+`LTSM` is the OCR backend's "long text, single mode" — better recall on multi-line strings. Used when DemoBank's confirmation message wraps across two lines.
+
+**Parameters**
+
+- `targetText` — substring to find.
+- `timeout` — seconds to wait.
+- `fullRegion` — `true` for the whole region, `false` for left half.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean longMessageOk() {
+    return screenOperationsManager.waitForTextLTSM(
+        "Your statement is ready for download", 10, true);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`OCRManager.waitForTextLTSM(String, int, boolean)`](/managers/ocr/#waitfortextltsmstring-targettext-int-timeout-boolean-fullregion) — the same method documented at its source.
+
+#### `waitForTextLTSM(String targetText, int timeout)`
+
+Same as above with `fullRegion = true` implicit.
+
+**Parameters**
+
+- `targetText` — substring to find.
+- `timeout` — seconds to wait.
+
+**Returns** `boolean` — `true` if found in time.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean longMessageOk() {
+    return screenOperationsManager.waitForTextLTSM(
+        "Your statement is ready for download", 10);
+}
+```
+
+</CodeWindow>
+
+Differs from the three-arg variant only by the implicit `fullRegion = true`.
+
+Canonical home: [`OCRManager.waitForTextLTSM(String, int)`](/managers/ocr/#waitfortextltsmstring-targettext-int-timeout) — the same method documented at its source.
+
+### Region delegations
+
+#### `findRegionBelow(String imagePath, int height)`
+
+Return a `Region` of given height immediately below the located sprite. Used to scope OCR to the row right under DemoBank's `balance_label.png`.
+
+**Parameters**
+
+- `imagePath` — path to the anchor PNG.
+- `height` — height of the returned region in pixels.
+
+**Returns** `Region` — the computed sub-region, or `null` if the anchor was not found.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+Region balanceRow() {
+    return screenOperationsManager.findRegionBelow("balance_label.png", 40);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.findRegionBelow(String, int)`](/managers/regions/#findregionbelowstring-imagepath-int-height) — the same method documented at its source.
+
+#### `validateRegion(String imagePath, String errorMessage, int height)`
+
+`findRegionBelow` plus assertion — throw with `errorMessage` if the anchor was not found.
+
+**Parameters**
+
+- `imagePath` — path to the anchor PNG.
+- `errorMessage` — failure message.
+- `height` — height of the returned region in pixels.
+
+**Returns** `Region` — the computed sub-region (throws otherwise).
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+Region requireBalanceRow() {
+    return screenOperationsManager.validateRegion(
+        "balance_label.png", "Balance label not visible", 40);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.validateRegion(String, String, int)`](/managers/regions/#validateregionstring-imagepath-string-errormessage-int-height) — the same method documented at its source.
+
+#### `performScrollAndFind(String referenceImagePath, String targetImagePath, int scrollDistance, int maxAttempts, String direction)`
+
+Scroll relative to a reference sprite until the target sprite is found, or `maxAttempts` is reached. Used to scroll DemoBank's transaction list until `savings_account_row.png` comes into view.
+
+**Parameters**
+
+- `referenceImagePath` — anchor PNG to scroll relative to.
+- `targetImagePath` — sprite to look for after each scroll.
+- `scrollDistance` — pixels per scroll step.
+- `maxAttempts` — give up after this many steps.
+- `direction` — `"up"` or `"down"`.
+
+**Returns** `boolean` — `true` if found.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+boolean scrollToSavings() {
+    return screenOperationsManager.performScrollAndFind(
+        "accounts_link.png", "savings_account_row.png",
+        200, 10, "down");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.performScrollAndFind(String, String, int, int, String)`](/managers/regions/#performscrollandfindstring-referenceimagepath-string-targetimagepath-int-scrolldistance-int-maxattempts-string-direction) — the same method documented at its source.
+
+#### `performScrollAndFind(String referenceImagePath, String targetImagePath, int scrollDistance, int maxAttempts)`
+
+Same as above with `direction = "down"` implicit.
+
+**Parameters**
+
+- `referenceImagePath` — anchor PNG.
+- `targetImagePath` — target PNG.
+- `scrollDistance` — pixels per step.
+- `maxAttempts` — give-up count.
+
+**Returns** `boolean` — `true` if found.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+boolean scrollToSavings() {
+    return screenOperationsManager.performScrollAndFind(
+        "accounts_link.png", "savings_account_row.png", 200, 10);
+}
+```
+
+</CodeWindow>
+
+Differs from the five-arg variant only by the implicit `"down"`.
+
+Canonical home: [`RegionManager.performScrollAndFind(String, String, int, int)`](/managers/regions/#performscrollandfindstring-referenceimagepath-string-targetimagepath-int-scrolldistance-int-maxattempts) — the same method documented at its source.
+
+#### `performScrollAndFindText(String referenceImagePath, String targetText, int scrollDistance, int maxAttempts)`
+
+Scroll until the OCR backend reads the target text. Used to scroll DemoBank's statement list until a specific month-year heading appears.
+
+**Parameters**
+
+- `referenceImagePath` — anchor PNG.
+- `targetText` — substring to find via OCR after each step.
+- `scrollDistance` — pixels per step.
+- `maxAttempts` — give-up count.
+
+**Returns** `boolean` — `true` if found.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean scrollToMay() {
+    return screenOperationsManager.performScrollAndFindText(
+        "statement_link.png", "May 2026", 200, 10);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.performScrollAndFindText(...)`](/managers/regions/#performscrollandfindtextstring-referenceimagepath-string-targettext-int-scrolldistance-int-maxattempts) — the same method documented at its source.
+
+#### `scrollVerticallyFromLeft(double xRatioFromLeft, double scrollRatio, boolean directionUp)`
+
+Mouse-wheel scroll at a horizontal position given as a ratio of the active region's width. Avoids the need to capture an anchor when the layout is well-known.
+
+**Parameters**
+
+- `xRatioFromLeft` — `0.0` to `1.0`, horizontal anchor.
+- `scrollRatio` — vertical scroll distance as a ratio of region height.
+- `directionUp` — `true` for up, `false` for down.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void halfPageDown() {
+    screenOperationsManager.scrollVerticallyFromLeft(0.5, 0.5, false);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.scrollVerticallyFromLeft(double, double, boolean)`](/managers/regions/#scrollverticallyfromleftdouble-xratiofromleft-double-scrollratio-boolean-directionup) — the same method documented at its source.
+
+#### `extractTextNearImage(String imagePath, double similarity, int marginX)`
+
+OCR a horizontal strip around the located sprite with a horizontal margin. Used to read DemoBank's balance digits right next to `balance_label.png`.
+
+**Parameters**
+
+- `imagePath` — anchor PNG.
+- `similarity` — `0.7` to `0.99`.
+- `marginX` — horizontal pixels to extend on each side.
+
+**Returns** `String` — the OCR'd text.
+
+**Throws** `FindFailed` — if the anchor was not found.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+String readBalance() throws FindFailed {
+    return screenOperationsManager.extractTextNearImage(
+        "balance_label.png", 0.95, 100);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.extractTextNearImage(String, double, int)`](/managers/regions/#extracttextnearimagestring-imagepath-double-similarity-int-marginx) — the same method documented at its source.
+
+#### `clickOnInputByRowAndColumn(String columnUnique, String rowIdentifierText, String columnHeaderText)`
+
+Click an input cell located by table row (matched by OCR text) and column (matched by a unique header label). Used to click into row "Alice" column "IBAN" on DemoBank's beneficiaries table — the table layout changes with language and resolution, so coordinates would not survive.
+
+**Parameters**
+
+- `columnUnique` — header that uniquely identifies the column.
+- `rowIdentifierText` — text that identifies the row.
+- `columnHeaderText` — full header label for OCR lookup.
+
+**Returns** `boolean` — `true` if the cell was found and clicked.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+boolean editIban() {
+    return screenOperationsManager.clickOnInputByRowAndColumn(
+        "IBAN", "Alice", "IBAN");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`RegionManager.clickOnInputByRowAndColumn(...)`](/managers/regions/#clickoninputbyrowandcolumnstring-uniquecolumn-string-rowidentifiertext-string-columnheadertext) — the same method documented at its source.
+
+### Capture delegations
+
+#### `captureScreen(String savePath)`
+
+Save the active region's pixels to disk as a PNG. Used at the end of every DemoBank scenario for the human reviewer.
+
+**Parameters**
+
+- `savePath` — file path to write the PNG to.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void snapshotEnd() {
+    screenOperationsManager.captureScreen("target/transfer-end.png");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`CaptureManager.captureScreen(String)`](/managers/captures/#capturescreenstring-savepath) — the same method documented at its source.
+
+#### `logInfo(String message)`
+
+Write an `[INFO]` line to the framework log and optionally embed it in the next capture's annotation. The instance method on the façade — distinct from the static `KeywordUtil.logInfo` below.
+
+**Parameters**
+
+- `message` — string to log.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void announce() {
+    screenOperationsManager.logInfo("Filling DemoBank credentials");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`CaptureManager.logInfo(String)`](/managers/captures/#loginfostring-message) — the same method documented at its source.
+
+#### `logError(String message)`
+
+Write an `[ERROR]` line and embed it in the next capture's annotation.
+
+**Parameters**
+
+- `message` — string to log.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void noteFailure() {
+    screenOperationsManager.logError("Dashboard logo never appeared");
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`CaptureManager.logError(String)`](/managers/captures/#logerrorstring-message) — the same method documented at its source.
+
+#### `showAutoClosingPopup(String message, int durationMillis)`
+
+Pop a non-modal Swing dialog with `message`, auto-dismissed after `durationMillis`. Used to overlay a "Starting transfer" banner on top of DemoBank while the test runs unattended.
+
+**Parameters**
+
+- `message` — text to display.
+- `durationMillis` — milliseconds before auto-close.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void announceStep() {
+    screenOperationsManager.showAutoClosingPopup(
+        "Starting transfer of 50 €", 2000);
+}
+```
+
+</CodeWindow>
+
+Canonical home: [`CaptureManager.showAutoClosingPopup(String, int)`](/managers/captures/#showautoclosingpopupstring-message-int-durationmillis) — the same method documented at its source.
+
+## Utilities (façade-only)
+
+These methods do not delegate — they are the unique value of the façade. The full reference lives here.
+
+### `postClickDelay(String buttonName)`
+
+Static helper — sleep for a button-specific delay after a click, so the next action does not race the UI. The delay table is hard-coded in the method: `"TOGGLE PRESCAN"` waits 1000 ms, `"CONFIRM"` 1200 ms, `"VALIDATE"` 800 ms, anything containing `"POPUP"` 500 ms, everything else 0 ms.
+
+**Parameters**
+
+- `buttonName` — name of the button just clicked. Matched case-insensitively against the internal table.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void confirmAndWait() {
+    screenOperationsManager.clickOn("confirm_button.png");
+    ScreenOperationsManager.postClickDelay("CONFIRM");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Hard-coded delay table">
+  The button names and delays are baked into the method. If your project has a button that needs a specific post-click delay, this is the obvious place to add it — but be aware that the table is shared across all tests in the JVM.
+</Aside>
+
+### `normalizeText(String text)`
+
+Static utility — strip diacritics, lowercase, drop everything that is not `[a-z0-9]`. Built on `java.text.Normalizer.Form.NFD`. Used to compare OCR results across locales — DemoBank's "Bénéficiaire" and "beneficiaire" collapse to the same `"beneficiaire"`.
+
+**Parameters**
+
+- `text` — string to normalise.
+
+**Returns** `String` — the normalised string (alphanumeric ASCII, lowercase).
+
+<CodeWindow title="OCRComparisons.java">
+
+```java
+boolean sameBeneficiary(String ocrRead) {
+    return ScreenOperationsManager.normalizeText(ocrRead)
+        .equals(ScreenOperationsManager.normalizeText("Bénéficiaire"));
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Aggressive normalisation">
+  The regex strips spaces and punctuation too. `"Mr. O'Brien"` becomes `"mrobrien"`. That is intentional — it makes OCR comparisons survive both transliteration and spacing drift — but it does mean you cannot use this on strings where punctuation matters.
+</Aside>
+
+### `clearTextCache()`
+
+Static utility — clear the per-thread OCR coordinate cache that `ScreenOperationsManager` keeps for `clickOnInputByRowAndColumn` and friends. Call between DemoBank scenarios when the screen has changed enough that yesterday's coordinates are stale.
+
+**Parameters** None.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+@AfterEach
+void resetCacheBetweenScenarios() {
+    ScreenOperationsManager.clearTextCache();
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Per-thread, not global">
+  The cache is a `ThreadLocal<Map<String, int[]>>`. Calling `clearTextCache()` from thread A does not clear thread B's cache. That is what you want for parallel suites.
+</Aside>
+
+### `markStepAsEmpty(String stepName)`
+
+Instance method — log a warning, log a failure, then throw `AssertionError`. Used as the body of placeholder steps so the test fails loud the moment someone runs an unfinished DemoBank scenario.
+
+**Parameters**
+
+- `stepName` — name of the empty step, embedded in the message. `null` is allowed and renders as `"this step"`.
+
+**Returns** `void` — Nothing. Always throws.
+
+**Throws** `AssertionError` — every call.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void downloadStatementPdf() {
+    screenOperationsManager.markStepAsEmpty("downloadStatementPdf");
+}
+```
+
+</CodeWindow>
+
+### `setFastDragDelays()`
+
+Instance method — set the three `Settings.DelayBeforeMouseDown`, `Settings.DelayBeforeDrag`, `Settings.DelayBeforeDrop` to `0.2` seconds. Drops the OculiX default delays for drag-and-drop on DemoBank's account-reorder page, where the default is conservative.
+
+**Parameters** None.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void reorderAccounts() {
+    screenOperationsManager.setFastDragDelays();
+    // drag-and-drop happens here
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Global, JVM-wide">
+  `Settings` is a global OculiX class. Calling `setFastDragDelays()` affects every thread in the JVM until something resets the values. If two parallel suites need different delays, do not call this.
+</Aside>
+
+### `ScreenClick(String focusedApp)`
+
+Instance method — focus an application by its window title, then click the centre of its window. The one in-place method that does not fit cleanly under any single Manager.
+
+**Parameters**
+
+- `focusedApp` — window title (or matching pattern) passed to OculiX's `App.focus(...)`.
+
+**Returns** `void` — Nothing. Failures are logged via `logError`.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void focusDemoBank() {
+    screenOperationsManager.ScreenClick("DemoBank");
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Camel-case is the original">
+  The capital `S` in `ScreenClick` is historical — the method was kept name-stable to avoid breaking callers. New code should treat it like a regular method despite the capitalisation.
+</Aside>
+
+### Logging helpers (`KeywordUtil` nested class)
+
+`ScreenOperationsManager.KeywordUtil` is a static nested class that holds six structured logging methods. Every entry is prefixed with a millisecond timestamp and the calling thread name, which keeps concurrent test logs disentangleable without any external dependency. INFO and PASS go to `stdout`; WARN, ERROR, FAIL, and STOP go to `stderr`.
+
+#### `KeywordUtil.logInfo(String message)`
+
+Write an `INFO` line to `stdout`.
+
+**Parameters**
+
+- `message` — string to log.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void announce() {
+    ScreenOperationsManager.KeywordUtil.logInfo("Starting transfer of 50 €");
+}
+```
+
+</CodeWindow>
+
+#### `KeywordUtil.markPassed(String message)`
+
+Write a `PASS` line to `stdout`. Used at DemoBank scenario success points.
+
+**Parameters**
+
+- `message` — success message.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void scenarioPassed() {
+    ScreenOperationsManager.KeywordUtil.markPassed(
+        "Transfer of 50 € from checking to savings confirmed");
+}
+```
+
+</CodeWindow>
+
+#### `KeywordUtil.markWarning(String message)`
+
+Write a `WARN` line to `stderr`. Used for non-fatal anomalies like a missing optional sprite.
+
+**Parameters**
+
+- `message` — warning message.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void warnIfBadgeMissing() {
+    ScreenOperationsManager.KeywordUtil.markWarning(
+        "Promotional badge sprite not found — continuing");
+}
+```
+
+</CodeWindow>
+
+#### `KeywordUtil.markError(String message)`
+
+Write an `ERROR` line to `stderr`. Used for errors that do not abort the test (typically logged before a fallback attempt).
+
+**Parameters**
+
+- `message` — error message.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void noteFailedAttempt() {
+    ScreenOperationsManager.KeywordUtil.markError(
+        "Sign-in click missed — retrying");
+}
+```
+
+</CodeWindow>
+
+#### `KeywordUtil.markFailed(String message)`
+
+Write a `FAIL` line to `stderr`. Used to report a step failure without throwing — the test continues so subsequent capture steps still run.
+
+**Parameters**
+
+- `message` — failure message.
+
+**Returns** `void` — Nothing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void noteFailure() {
+    ScreenOperationsManager.KeywordUtil.markFailed(
+        "Transfer success banner did not appear");
+}
+```
+
+</CodeWindow>
+
+#### `KeywordUtil.markFailedAndStop(String message)`
+
+Write a `STOP` line to `stderr` and throw `AssertionError`. The hard-stop method — abort the current DemoBank scenario deterministically. Callers can catch the `AssertionError` at the harness boundary.
+
+**Parameters**
+
+- `message` — stop message, also passed to the thrown error.
+
+**Returns** `void` — Nothing. Always throws.
+
+**Throws** `AssertionError` — every call.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void mustHaveDashboard() {
+    if (!screenOperationsManager.verifyImagePresence("dashboard_logo.png", 0.9)) {
+        ScreenOperationsManager.KeywordUtil.markFailedAndStop(
+            "Dashboard not visible — cannot continue scenario");
+    }
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="STOP is non-recoverable in the same scenario">
+  `markFailedAndStop` throws unconditionally. Use `markFailed` if you want the rest of the scenario (typically the capture and validation steps) to keep running.
+</Aside>
+
+## Killer features
+
+### The two-style API surface (façade + specialised)
+
+Most test classes start with the façade for terseness, then refactor to the specialised Managers as the code grows. The framework supports both without choosing — every façade method is a one-line delegate, and the specialised Managers are inherited fields on `ScreenOperationsConfig`.
+
+<CodeWindow title="DemoBankScenarioRefactor.java">
+
+```java
+class DemoBankScenarioRefactor extends ScreenOperationsConfig {
+
+    @Test
+    void terseStyle() {
+        // First draft — façade style, reads like a script.
+        screenOperationsManager.clickOn("username_field.png");
+        screenOperationsManager.typeText("alice@demobank.test");
+        screenOperationsManager.clickOn("password_field.png");
+        screenOperationsManager.typeText("Sup3rSecret!");
+        screenOperationsManager.clickOn("login_button.png");
+        screenOperationsManager.waitForElement("dashboard_logo.png", 10);
+    }
+
+    @Test
+    void pageObjectStyle() {
+        // Refactored — specialised Managers, verbs grouped by nouns.
+        clickManager.clickOn("username_field.png");
+        typeManager.typeText("alice@demobank.test");
+        clickManager.clickOn("password_field.png");
+        typeManager.typeText("Sup3rSecret!");
+        clickManager.clickOn("login_button.png");
+        waitManager.waitForElement("dashboard_logo.png", 10);
+    }
+}
+```
+
+</CodeWindow>
+
+**Why the method exists:** quick scripts and mature page-object code optimise for different things — terseness vs. local readability. Forcing one style across both stages costs you something in either direction. The façade lets you start fast and refactor later without changing semantics.
+
+**Which OculiX primitive makes it possible:** none, really — this is delegation discipline. The façade methods are one-liners on top of the specialised Managers, which are themselves thin wrappers over `Region.click(...)` and friends.
+
+### `KeywordUtil` — concurrent-safe logging without a dependency
+
+The nested `KeywordUtil` class is a six-method structured logger that fits in 30 lines. Every line carries a millisecond timestamp and the calling thread name. Two scenarios running in parallel produce interleaved but disentangleable output — no Logback, no SLF4J, no MDC.
+
+<CodeWindow title="ParallelTest.java">
+
+```java
+@Test
+void aliceTransfers() {
+    ScreenOperationsManager.KeywordUtil.logInfo("Alice scenario starting");
+    transferPage.send50EurToSavings();
+    ScreenOperationsManager.KeywordUtil.markPassed("Alice scenario passed");
+}
+
+@Test
+void bobTransfers() {
+    ScreenOperationsManager.KeywordUtil.logInfo("Bob scenario starting");
+    transferPage.send100EurToSavings();
+    ScreenOperationsManager.KeywordUtil.markPassed("Bob scenario passed");
+}
+
+// Parallel output:
+// 14:02:11.401 [INFO ] [pool-1-thread-1] Alice scenario starting
+// 14:02:11.402 [INFO ] [pool-1-thread-2] Bob scenario starting
+// 14:02:13.875 [PASS ] [pool-1-thread-1] Alice scenario passed
+// 14:02:14.012 [PASS ] [pool-1-thread-2] Bob scenario passed
+```
+
+</CodeWindow>
+
+**Why the method exists:** test logs are read by humans, not by Splunk. A logger that adds 200 KB of dependencies to format strings is bad value. The nested class is enough.
+
+**Which OculiX primitive makes it possible:** none — this is plain `java.time` + `System.out` / `System.err`. The point is that nothing more is needed.
+
+### `clickOnInputByRowAndColumn` — OCR-driven table navigation
+
+Tables in DemoBank's beneficiaries page have eight columns that shift in width with language and theme. Capturing a sprite per cell is unrealistic; pixel coordinates would be wrong tomorrow. `clickOnInputByRowAndColumn` solves it by OCR-locating the row text and the column header, then computing the cell intersection.
+
+<CodeWindow title="BeneficiariesPage.java">
+
+```java
+class BeneficiariesPage {
+
+    private final ScreenOperationsManager screen;
+
+    BeneficiariesPage(ScreenOperationsManager screen) {
+        this.screen = screen;
+    }
+
+    void editAliceIban() {
+        // Row identified by the OCR-read text "Alice Dupont".
+        // Column identified by the OCR-read header "IBAN".
+        boolean clicked = screen.clickOnInputByRowAndColumn(
+            "IBAN", "Alice Dupont", "IBAN");
+        if (!clicked) {
+            ScreenOperationsManager.KeywordUtil.markFailedAndStop(
+                "Could not locate the IBAN cell for Alice Dupont");
+        }
+        screen.typeText("FR76 3000 1007 9412 3456 7890 185");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why the method exists:** sprite-per-cell does not scale, and pixel coordinates do not survive a single browser zoom change. OCR-anchored navigation is the only deterministic option.
+
+**Which OculiX primitive makes it possible:** OculiX's `Region.text()` reads the active region with the embedded Tesseract backend (or PaddleOCR, depending on the configured backend). `clickOnInputByRowAndColumn` combines two such reads — one for the row, one for the column — and clicks the intersection rectangle's centre.
+
+## Pitfalls
+
+<Aside type="caution" title="The façade does not magically buy you parallel safety">
+  `ScreenOperationsManager` is a regular non-static class. Two parallel scenarios should each have their own instance (and each lives on its own thread). Calling the façade's instance methods from two threads on the same instance is undefined — the `ThreadLocal<Region>` on the parent class will give each thread its own region, but the underlying Managers were instantiated once. Stick to one façade per test class instance.
+</Aside>
+
+<Aside type="caution" title="`postClickDelay` is hard-coded">
+  The four button-name mappings are baked into the source. If your project has a button that needs a different delay, you have to add it there — there is no external configuration. The trade-off is that the table is visible at the call site; the cost is that you fork the framework to change it.
+</Aside>
+
+<Aside type="caution" title="`setFastDragDelays()` is JVM-global">
+  It mutates the OculiX `Settings` class, which is process-wide. Calling it from one scenario affects every scenario in the same JVM until something resets the values. If you need scenario-specific delays, set them before each scenario and reset them after, or use `try/finally`.
+</Aside>
+
+<Aside type="caution" title="`normalizeText` strips punctuation too">
+  The regex `[^a-z0-9]` drops spaces, hyphens, apostrophes, and dots. `"Mr. O'Brien"` becomes `"mrobrien"`. That is great for tolerant OCR comparisons; it is wrong if you need to round-trip the original string.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="ClickManager"
+    description="All click variants documented at their source, with the full signatures and the gotchas."
+    href="/managers/clicking/"
+  />
+  <LinkCard
+    title="WaitManager"
+    description="The busiest Manager in any real suite. The wait, assert, and disappear methods all live here."
+    href="/managers/waiting/"
+  />
+  <LinkCard
+    title="OCRManager"
+    description="Text-based wait and click via OculiX's embedded OCR backend."
+    href="/managers/ocr/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How the façade fits into ScreenOperationsConfig, the ThreadLocal Region model, and the per-call lifecycle."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Cookbook"
+    description="Three end-to-end DemoBank scenarios you can copy-paste."
+    href="/reference/cookbook/"
+  />
+</CardGrid>

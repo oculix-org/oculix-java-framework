@@ -1,0 +1,368 @@
+---
+title: ClickManager
+description: Click, double-click, hover, near-image click, top-right and window-center clicks.
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`ClickManager` owns every mouse-down event the framework can produce — single, double, hover, and the two anchor-relative variants that locate a target by image and then click *next* to it.
+
+**The eight methods at a glance:**
+
+- `clickOn(imagePath)` — find an image, single-click its centre.
+- `clickOn(imagePath, similarity)` — same, with an explicit match threshold.
+- `doubleClickOn(imagePath)` — find an image, double-click its centre.
+- `hoverOn(imagePath)` — wait for an image, park the cursor on it.
+- `clickTopRightOfImage()` — click the conventional close/X corner of the active region.
+- `clickNearImage(imagePath, similarity, offset, direction)` — find an anchor, click `offset` pixels in `direction`.
+- `clickAndTypeNearImage(imagePath, text, similarity, offset, direction)` — same anchor, then type the text with Enter.
+- `clickOnWindowCenter()` — click the geometric centre of the active region.
+
+**What this Manager does NOT own:**
+
+- Typing into the clicked field — that lives in [`TypeManager`](/managers/typing/).
+- Waiting for an element to appear before clicking — `waitForElement` belongs to `WaitManager`.
+- Clicking on text recognised by OCR — see `OCRManager.clickOnText`.
+- Building or moving sub-regions — that's [`RegionManager`](/architecture/).
+
+**When to reach for it:** any time you have a PNG sprite and you want a pointer event to land on it (or just next to it). In the DemoBank flow, every Sign in, every Transfer, every checking-account row goes through here.
+
+## How it works under the hood
+
+Every method follows the same three-stage shape: resolve the active `Region`, locate (or compute) a target inside it, dispatch the click via OculiX.
+
+<Steps>
+
+1. ### Resolve the active region
+   The Manager calls `screenHolder.get()` — the `ThreadLocal<Region>` held by `ScreenOperationsConfig`. That gives back whatever region the current thread has set: a VNC viewer rectangle, a second-monitor sub-region, or the OculiX primary screen as fallback.
+
+2. ### Build the target
+   For image-based methods, an OculiX `Pattern` is constructed from the path and (optionally) a similarity threshold. For coordinate-based methods (`clickTopRightOfImage`, `clickOnWindowCenter`), a `Location` is computed directly from the region's geometry.
+
+3. ### Delegate the click
+   The Manager calls `region.click(pattern)`, `region.doubleClick(...)`, or `region.hover(...)`. OculiX then runs OpenCV's `matchTemplate` over the region's pixels, finds the best match above threshold, and dispatches a synthetic mouse event through `java.awt.Robot` (or the VNC protocol if you're in remote mode).
+
+</Steps>
+
+Three side effects are worth knowing about:
+
+- **Highlight on double-click and on near-image** — both call `region.highlight(highlightDelay)` before the click, so a red rectangle flashes for `highlightDelay` milliseconds. Useful in demos, invisible at the default `0`.
+- **Hover settles for half a second** — `hoverOn` issues a `wait(new Region(0,0,1,1), 0.5)` after parking the cursor, giving tooltips time to render.
+- **Errors are swallowed, not rethrown** — most methods catch `FindFailed` and log instead of failing the test. `clickOn(String)` is the exception; it rethrows as `RuntimeException`. See each method's contract below.
+
+## Method reference
+
+### `clickOn(String imagePath)`
+
+The default click. Locates `imagePath` on the active region with OculiX's default similarity threshold, then performs a single left-click on the match centre. Use this for any button whose sprite is visually unambiguous on screen — login buttons, OK buttons, navigation links.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite. Resolved relative to the project's image base directory (configured in `RunConfiguration`), or as an absolute path if it starts with `/` or a drive letter.
+
+**Returns** `void` — Nothing. The click either lands or the method throws.
+
+**Throws** `RuntimeException` wrapping any exception from OculiX, including `FindFailed` when the image is not on screen at the engine's default similarity threshold.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void signIn() {
+    clickManager.clickOn("login_button.png");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="This is the only click variant that rethrows">
+  Unlike `clickOn(String, double)` and the rest of this Manager, this overload wraps every exception in a `RuntimeException` and rethrows. If you want the test to keep going on a miss, call the two-arg overload instead.
+</Aside>
+
+### `clickOn(String imagePath, double similarity)`
+
+A click with an explicit similarity threshold. Builds a `Pattern` with `.similar(similarity)`, then clicks the centre of the best match above that threshold. Reach for this when a button's appearance varies subtly between runs — antialiasing differences, theme variants, sub-pixel scrolling.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite. Same resolution rules as the no-similarity overload.
+- `similarity` — match threshold in `[0.0, 1.0]`. Practical range: `0.70` forgiving (accepts noticeable visual drift), `0.90` strict, `0.95` paranoid. The framework's default elsewhere is `0.99` — use that as a starting point and lower only if you have a concrete miss.
+
+**Returns** `void` — Nothing. Unlike the one-arg overload, this method **logs and continues** on `FindFailed` instead of throwing.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void confirmTransfer() {
+    // Confirm button has subtle gradient differences between OS themes.
+    clickManager.clickOn("confirm_button.png", 0.85);
+}
+```
+
+</CodeWindow>
+
+Differs from `clickOn(String)` by accepting a similarity threshold and by **not rethrowing on miss**. If you want a strict failure on miss, wrap the call in a `waitManager.assertElementPresent(...)` check first.
+
+### `doubleClickOn(String imagePath)`
+
+Find an image, highlight the match for `highlightDelay` milliseconds, then double-click its centre. Useful for list-row activation, file-open gestures, expand-collapse toggles — anything where the application semantics distinguish a single click from a double.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite. Same resolution rules as `clickOn`.
+
+**Returns** `void` — Nothing. On `FindFailed`, logs and returns without throwing.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void openCheckingAccount() {
+    // Double-click the row to drill into transaction history.
+    clickManager.doubleClickOn("checking_account_row.png");
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="The pre-click highlight">
+  This method calls `find(pattern).highlight(highlightDelay)` before clicking. With the framework default `highlightDelay = 0`, the highlight is effectively invisible. Bump it to `500` in `ScreenOperationsConfig` when recording a demo video.
+</Aside>
+
+### `hoverOn(String imagePath)`
+
+Wait up to five seconds for the image to appear, then park the cursor over its centre. After the move, the Manager sleeps for half a second to let tooltips, dropdowns, or hover-state styles render before your next call.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite. Same resolution rules as `clickOn`.
+
+**Returns** `void` — Nothing. On `FindFailed`, logs at `WARN` level and returns without throwing.
+
+<CodeWindow title="DashboardPage.java">
+
+```java
+void revealBalanceTooltip() {
+    // Hover the balance label to expose the breakdown tooltip.
+    clickManager.hoverOn("balance_label.png");
+    // The half-second post-hover wait already happened — tooltip is up.
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="The built-in wait is hard-coded">
+  The internal `wait(pattern, 5)` is not configurable from the call site. If you need a longer pre-hover wait, call `waitManager.waitForElement(...)` first and then `hoverOn(...)` — the second call will find the image instantly.
+</Aside>
+
+### `clickTopRightOfImage()`
+
+Click the conventional close/X corner of the active region: 55 pixels left of the right edge, 20 pixels down from the top. The name is historical — it does **not** take an image argument despite what it suggests. It clicks the active `Region`'s top-right corner, full stop.
+
+**Parameters**
+
+- *(none)*
+
+**Returns** `boolean` — Always `true` if the call returned normally. The signature exists for symmetry with the other return-bearing methods in the Manager.
+
+**Throws** `Exception` — declared but the body does not actually throw. The `throws` clause is a vestige of an older VNC-aware implementation.
+
+<CodeWindow title="CleanupPage.java">
+
+```java
+void closeStrayPopup() {
+    // Some DemoBank workflows leave a popup behind. Slam its X.
+    clickManager.clickTopRightOfImage();
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Coordinates are hard-coded">
+  The `-55, +20` offset matches a specific window-decoration convention (a roughly 50-px-wide close button, 40-px-tall title bar). Apps with non-standard chrome — borderless windows, custom title bars, ultra-wide close buttons — will miss. For such targets, capture a close-icon sprite and use `clickOn("close_window.png")` instead.
+</Aside>
+
+### `clickNearImage(String imagePath, double similarity, int offset, String direction)`
+
+Find an anchor image, build a strip of width or height `offset` on one of its four sides, then double-click the centre of that strip. The strip is highlighted briefly before the click. This is the workhorse for *"click the input field to the right of the label"* — a common pattern when the field itself has no stable sprite but its label does.
+
+**Parameters**
+
+- `imagePath` — path to the anchor PNG sprite. Same resolution rules as `clickOn`.
+- `similarity` — match threshold for the anchor, in `[0.0, 1.0]`. Use `0.85` as a default; the anchor only needs to be approximately right because the actual click target is computed geometrically from its bounds.
+- `offset` — distance in **pixels** from the anchor edge to the far edge of the click strip. Also doubles as the strip's width (for `left`/`right`) or height (for `up`/`down`).
+- `direction` — one of `"left"`, `"right"`, `"up"`, `"down"` (case-insensitive). Any other value logs an error and returns `false`.
+
+**Returns** `boolean` — `true` if the anchor was found, the direction parsed, and the click was dispatched. `false` on any failure (anchor missing, invalid direction, OculiX error).
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void focusAmountField() {
+    // The amount input has no stable sprite, but the "Amount:" label does.
+    // The field sits 120 px to the right of the label.
+    clickManager.clickNearImage("amount_label.png", 0.85, 120, "right");
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="It's a double-click, not a single">
+  Despite the name, the method calls `doubleClick(center)`. In a text field this selects the word under the cursor — usually harmless, sometimes surprising. If single-click is critical, fall through to `clickOn` with a captured sprite for the actual target.
+</Aside>
+
+### `clickAndTypeNearImage(String imagePath, String text, double similarity, int offset, String direction)`
+
+Chain `clickNearImage` with `TypeManager.typeTextWithEnter`. Focuses a field located by an anchor, types the supplied text, and presses Enter. Built for label-anchored form fields: amount, search box, login username next to a *Username:* label.
+
+**Parameters**
+
+- `imagePath` — path to the anchor PNG sprite. Same as `clickNearImage`.
+- `text` — the literal string to type after focusing the field. Followed by an Enter keypress courtesy of `typeTextWithEnter`.
+- `similarity` — anchor match threshold, in `[0.0, 1.0]`. See `clickNearImage`.
+- `offset` — pixel distance from the anchor edge to the click strip's far edge.
+- `direction` — `"left"`, `"right"`, `"up"`, `"down"`. Case-insensitive.
+
+**Returns** `boolean` — `true` if both the click and the typing dispatched. `false` if the anchor was not found or the direction was invalid; in that case `typeTextWithEnter` is **not** called.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void enterAmount(String euros) {
+    // One call: focus the amount field, type the value, press Enter.
+    clickManager.clickAndTypeNearImage(
+        "amount_label.png", euros, 0.85, 120, "right");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Enter is non-optional">
+  This method always submits with Enter. If your form posts on blur or has a separate Confirm button, you want `clickNearImage` followed by `typeManager.typeText` — the Enter here will fire the form prematurely.
+</Aside>
+
+### `clickOnWindowCenter()`
+
+Click the geometric centre of the active `Region`. No image search, no waiting. Used to dismiss modal dialogs that capture a click anywhere on their background, to focus a window before sending keys, or as a deliberate no-op click during instrumentation.
+
+**Parameters**
+
+- *(none)*
+
+**Returns** `void` — Nothing. On internal exception, logs at `WARN` level and returns without throwing.
+
+**Throws** `Exception` — declared on the signature but the body catches everything and logs. The `throws` clause is a vestige; in practice this method never propagates an exception.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void giveFocusToLoginWindow() {
+    // After alt-tabbing to the DemoBank window, click its centre
+    // to ensure subsequent typeText calls land in the right place.
+    clickManager.clickOnWindowCenter();
+}
+```
+
+</CodeWindow>
+
+## Killer features
+
+### `clickNearImage` — anchor, then offset
+
+The most common form-field problem in visual automation: the field itself has no stable visual signature (it's just a white rectangle), but a label next to it does. Capturing the field as a sprite is brittle — every font tweak, every blank-vs-filled state change breaks the match. Capturing the *label* and then clicking a fixed offset away from it is stable as long as the layout is.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+class TransferPage extends ScreenOperationsConfig {
+
+    void prepareTransfer(String amountEuros) {
+        // "From" and "To" dropdowns sit below their labels.
+        clickManager.clickNearImage("from_label.png", 0.85, 40, "down");
+        clickManager.clickOn("checking_account_row.png");
+
+        clickManager.clickNearImage("to_label.png", 0.85, 40, "down");
+        clickManager.clickOn("savings_account_row.png");
+
+        // Amount field sits 120 px to the right of its label.
+        clickManager.clickNearImage("amount_label.png", 0.85, 120, "right");
+        typeManager.typeText(amountEuros);
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Real-world forms rarely give you a clean sprite for every input. Labels, on the other hand, are designed to be visually distinctive (they're how *humans* find the field). Anchoring on the label and computing the field's position from layout is more robust than chasing the field itself.
+
+**Which OculiX primitive makes it possible.** `Match.getX/Y/W/H` exposes the anchor's bounding box; `new Region(...)` builds the offset strip; `Region.getCenter()` gives the click target. All four are vanilla OculiX — the value here is that the Manager packages them into one call.
+
+### `clickAndTypeNearImage` — anchor + type combo
+
+The same anchor-then-offset trick, fused with `typeTextWithEnter`. One method call replaces three: locate the label, focus the field, type-and-submit.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+class LoginPage extends ScreenOperationsConfig {
+
+    void signInAsAlice() {
+        // Both username and password fields sit to the right
+        // of their respective labels in DemoBank's login form.
+        clickManager.clickAndTypeNearImage(
+            "username_label.png", "alice@demobank.test", 0.85, 110, "right");
+
+        clickManager.clickAndTypeNearImage(
+            "password_label.png", "Sup3rSecret!",        0.85, 110, "right");
+        // typeTextWithEnter already pressed Enter on the password field,
+        // which submits the form. No clickOn("login_button.png") needed.
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** In label-anchored form layouts (which is most of them), every field follows the same pattern: click, type, move on. Hand-rolling three calls per field gets repetitive in a 12-field onboarding form. The combo method collapses each field into one line.
+
+**Which OculiX primitive makes it possible.** `Region.doubleClick(Location)` for the focus, and the `KeyEvent.VK_ENTER` injection inside `TypeManager.typeTextWithEnter`. The Manager simply wires the two together with a guard: if the anchor isn't found, the typing is skipped — no orphan keystrokes in your test log.
+
+## Pitfalls
+
+<Aside type="caution" title="`clickOn(String)` and `clickOn(String, double)` have different error contracts">
+  The one-arg overload **rethrows** as `RuntimeException`. The two-arg overload **swallows** `FindFailed` and only logs. If you copy-paste between the two, your test's failure semantics quietly change. When in doubt, assert with `waitManager.assertElementPresent(...)` first.
+</Aside>
+
+<Aside type="caution" title="`clickTopRightOfImage` does not take an image">
+  The name reads like *"click the top-right of this image"*. It actually clicks the top-right corner of the active `Region`, with a hard-coded `-55, +20` offset tuned for standard window chrome. Apps with non-standard title bars will miss.
+</Aside>
+
+<Aside type="caution" title="`clickNearImage` issues a double-click">
+  The implementation calls `doubleClick`, not `click`. In text inputs this selects the word under the cursor — usually fine, occasionally surprising. If single-click is required, capture a sprite for the actual target and use `clickOn`.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="TypeManager"
+    description="The natural next call after a click — type, paste, type-with-Enter."
+    href="/managers/typing/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade that exposes every ClickManager method without holding a separate reference."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How ClickManager reads its target Region from ScreenOperationsConfig's ThreadLocal."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Overview"
+    description="What the framework is, and why ClickManager is just one Manager out of seven."
+    href="/overview/"
+  />
+</CardGrid>

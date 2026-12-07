@@ -1,0 +1,498 @@
+---
+title: CaptureManager
+description: Screenshots, overlays, annotated captures, error post-mortems, and streaming GIF recordings with Thames Mode playback.
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`CaptureManager` owns everything around *"save what's on screen right now"* — plain PNG captures, overlays (highlight rectangle, crosshair, banner), stability-aware captures, error post-mortems with sidecar stacktraces, base64 for HTML reports, and a streaming GIF recorder that writes each frame to disk instead of buffering. The capture toolkit you wish JUnit shipped with.
+
+**The twelve methods at a glance:**
+
+- `captureFullScreen(savePath)` — every connected monitor in a single PNG.
+- `captureRegion(region, savePath)` — the base method every other capture descends from.
+- `captureWithHighlight(region, savePath)` — annotated with a red rectangle overlay showing where the matcher looked.
+- `captureWithCrosshair(region, x, y, savePath)` — a red crosshair at an exact screen point.
+- `captureWithAnnotation(region, label, savePath)` — a white-on-black banner at the top with free text.
+- `captureUntilStable(region, stableMs, maxMs, savePath)` — poll the region and capture only once the pixels have settled.
+- `captureToBase64(region)` — PNG bytes as a base64 string ready to drop into HTML.
+- `captureOnError(throwable, savePath)` — post-mortem PNG plus a sidecar `.txt` with class, message, and full stacktrace.
+- `startRecording(region, path)` — streaming GIF recorder with default 200 ms polling and Thames Mode playback.
+- `startRecording(region, path, pollIntervalMs, speedup)` — same, with your own polling interval and playback speedup.
+- `showAutoClosingPopup(message, durationMillis)` — a centred, always-on-top Swing popup that closes itself.
+- `showCountdownPopup(message, seconds)` — a popup with a live "N seconds" counter that ticks down to zero.
+
+Plus the inner `TestRecorder` class returned by `startRecording`, exposing `stop()`, `frameCount()`, `path()`, and the `THAMES_MODE = 4.0` constant.
+
+**What this Manager does NOT own:**
+
+- Drawing on the live screen for a human viewer — that's OculiX's `Region.highlight(...)`, used by other Managers for temporary visual feedback.
+- Comparing captured images to reference sprites — see [`WaitManager.validateFinalVisualState`](/managers/waiting/) for reference-based visual assertions.
+- Uploading artefacts to an external report server — the Manager writes to disk (or returns base64); shipping the bytes to Allure, ReportPortal, or S3 is the caller's job.
+
+**When to reach for it:** any time you want a visual artefact — for a report, for a bug ticket, for the human reviewer, or for the future you who will debug this at 3 AM three months from now.
+
+## How it works under the hood
+
+Every method resolves a target `Region`, grabs the pixels via OculiX's built-in `Screen.capture(...)`, then either writes the raw PNG, applies a `Graphics2D` overlay, or streams frames into an animated GIF.
+
+<Steps>
+
+1. ### Resolve the active region
+   Most methods accept a `region` argument. When it's `null` (or absent from the signature), the Manager falls back to `screenHolder.get()` — the `ThreadLocal<Region>` set by `ScreenOperationsConfig`. This is what makes parallel VNC sessions safe: each thread captures its own screen without arguing over a global.
+
+2. ### Grab the pixels
+   `region.getScreen().capture(region)` returns an OculiX `ScreenImage`. The Manager either saves it directly (base method), unwraps its `BufferedImage` for further overlay work, or feeds it to the GIF stream.
+
+3. ### Overlay, encode, save
+   For overlay methods, `Graphics2D` draws the highlight/crosshair/banner directly onto the `BufferedImage`. For base64, `ImageIO.write` produces PNG bytes into a `ByteArrayOutputStream`. For the recorder, the frame goes into the animated GIF stream via `ImageIO.getImageWritersByFormatName("gif").next()` with manually crafted metadata.
+
+</Steps>
+
+Two cross-cutting behaviours to know:
+
+- **Timestamp collision safety** — every save path uses a millisecond-resolution timestamp (`yyyyMMdd_HHmmss_SSS`), so two captures from the same test at the same instant get distinct filenames. The 3-digit millisecond suffix is what saves you when a `foreach` loop dispatches five captures in the same second.
+- **The GIF recorder streams to disk** — each frame is encoded and flushed the moment it is grabbed. RAM stays flat regardless of recording duration. You can record an entire integration suite without buffering a single megabyte beyond one frame at a time.
+
+## Method reference
+
+### `captureFullScreen(String savePath)`
+
+Captures every connected monitor as a single PNG built from a `Region` unioning all screens. Useful when the bug doesn't know which display it lives on and you don't want to play "find the broken pixel" across three monitors.
+
+**Parameters**
+
+- `savePath` — destination directory for the `capture_<timestamp>.png` file (created if missing).
+
+**Returns** `String` — absolute path of the saved file, or `null` on failure.
+
+<CodeWindow title="DashboardPage.java">
+
+```java
+void snapshotMultiMonitorSetup() {
+    String path = captureManager.captureFullScreen("reports/dashboard-boot/");
+}
+```
+
+</CodeWindow>
+
+### `captureRegion(Region region, String savePath)`
+
+The base method every other capture descends from. Grabs `region` and writes it as `capture_<timestamp>.png` into `savePath`. If `region` is `null`, falls back to `screenHolder.get()`.
+
+**Parameters**
+
+- `region` — the region to capture; `null` uses the thread-local active region.
+- `savePath` — destination directory (created if missing).
+
+**Returns** `String` — absolute path of the saved file, or `null` on failure.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void snapshotTransferPanel(Region transferPanel) {
+    captureManager.captureRegion(transferPanel, "reports/transfer/");
+}
+```
+
+</CodeWindow>
+
+### `captureWithHighlight(Region region, String savePath)`
+
+Captures the active screen and draws a red rectangle over `region`. The rectangle has a four-pixel border and a 25 % semi-transparent red fill — unambiguously readable even on dark themes. For the Sherlock in you debugging a `FindFailed` on a Sunday night.
+
+**Parameters**
+
+- `region` — the region to outline, in screen coordinates.
+- `savePath` — destination directory for the `highlight_<timestamp>.png` file.
+
+**Returns** `String` — absolute path of the saved file, or `null` on failure.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void showWhereTheMatcherLooked(Region searchZone) {
+    captureManager.captureWithHighlight(searchZone, "reports/where_we_looked/");
+}
+```
+
+</CodeWindow>
+
+### `captureWithCrosshair(Region region, int x, int y, String savePath)`
+
+Captures `region` and draws a crosshair on screen-absolute coordinates `(x, y)` — typically the exact click target. X marks the spot. Two twenty-pixel arms plus a sixteen-pixel outer ring in red, anti-aliased.
+
+**Parameters**
+
+- `region` — the region to capture, in screen coordinates.
+- `x`, `y` — absolute screen coordinates of the crosshair centre.
+- `savePath` — destination directory for the `crosshair_<timestamp>.png` file.
+
+**Returns** `String` — absolute path of the saved file, or `null` on failure.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void showClickTargetOnCheckingRow(Region accountsPanel, int clickX, int clickY) {
+    captureManager.captureWithCrosshair(
+        accountsPanel, clickX, clickY, "reports/click_debug/");
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Useful in a bug ticket">
+  Attach the crosshair PNG to a *"click did nothing"* ticket and the reviewer sees instantly that the click landed four pixels north of the actual button. Saves an hour of arguing about which coordinate frame the coords are in.
+</Aside>
+
+### `captureWithAnnotation(Region region, String label, String savePath)`
+
+Captures `region` and overlays `label` at the top as a white-on-black banner. Bakes the context directly into the image — vintage Polaroid with a marker on the bottom, but on the top and with anti-aliased text.
+
+**Parameters**
+
+- `region` — the region to capture.
+- `label` — free text rendered inside a black banner at the top-left of the image.
+- `savePath` — destination directory for the `annotated_<timestamp>.png` file.
+
+**Returns** `String` — absolute path of the saved file, or `null` on failure.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void snapshotAfterEachStep(Region panel, String step) {
+    captureManager.captureWithAnnotation(
+        panel, "Step: " + step, "reports/transfer_steps/");
+}
+```
+
+</CodeWindow>
+
+### `captureUntilStable(Region region, int stableMs, int maxMs, String savePath)`
+
+Polls `region` every 100 ms, comparing consecutive frames byte-by-byte. Once the region has been stable for `stableMs` milliseconds (no byte change between two consecutive frames), captures and returns the path. Times out after `maxMs` — a final capture is still returned on expiry. Avoids the classic mistake of capturing mid-animation and getting a PNG that shows half a sidebar and three quarters of a modal.
+
+**Parameters**
+
+- `region` — the region to watch and ultimately capture.
+- `stableMs` — required quiet window in milliseconds. Two consecutive frames must be byte-identical for this long.
+- `maxMs` — overall timeout in milliseconds; a final capture is returned on expiry.
+- `savePath` — destination directory for the `capture_<timestamp>.png` file.
+
+**Returns** `String` — absolute path of the saved file, or `null` on failure.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void snapshotFullyRenderedStatement(Region statementPanel) {
+    // The statement renders row-by-row over ~5 seconds.
+    // Wait for 2 seconds of pixel-stillness before capturing.
+    captureManager.captureUntilStable(
+        statementPanel, 2000, 30000, "reports/statement/");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Byte-comparison is strict">
+  Two frames are considered "the same" only when their PNG-encoded bytes are byte-identical. A single-pixel colour change, an anti-aliasing jitter, or a subtle animation on a distant part of the region resets the stable timer. Choose `stableMs` accordingly — `2000` is a good default for form-heavy UIs; drop to `800` for near-static content.
+</Aside>
+
+### `captureToBase64(Region region)`
+
+Captures `region` and returns a PNG-base64 string ready to drop into HTML as `<img src="data:image/png;base64,...">`. The format that spreadsheet warriors and email-report generators love — no file indirection, no broken hyperlinks three months later. Returns `null` on failure rather than throwing — a logger writing into a report should not crash the report itself.
+
+**Parameters**
+
+- `region` — the region to capture; `null` falls back to the thread-local active region.
+
+**Returns** `String` — PNG bytes encoded as a base64 string, or `null` on failure.
+
+<CodeWindow title="ReportBuilder.java">
+
+```java
+String htmlFragmentForFailure(Region failurePanel) {
+    String b64 = captureManager.captureToBase64(failurePanel);
+    return "<img src=\"data:image/png;base64," + b64 + "\" />";
+}
+```
+
+</CodeWindow>
+
+### `captureOnError(Throwable t, String savePath)`
+
+The post-mortem your future self will thank you for. Captures the active region into `error_<timestamp>.png` and writes a sibling `error_<timestamp>.txt` with the throwable's class name, message, and full stacktrace. One artefact pair per failure — pair them in the report and you see both the visual state and the call chain in one click.
+
+**Parameters**
+
+- `t` — the throwable whose class, message, and stacktrace are dumped into the sidecar text file.
+- `savePath` — destination directory for both files.
+
+**Returns** `String` — absolute path of the saved PNG, or `null` on failure.
+
+<CodeWindow title="LoginTest.java">
+
+```java
+@Test
+void loginFlow() {
+    try {
+        sm.clickOn("login.png");
+        sm.typeText("alice");
+        sm.clickOn("submit.png");
+        sm.waitForElement("dashboard_logo.png", 10);
+    } catch (Throwable t) {
+        // CI fails at 3 AM. The screen will be long gone by the morning.
+        // This pair saves you.
+        captureManager.captureOnError(t, "reports/failures/");
+        throw t;
+    }
+}
+```
+
+</CodeWindow>
+
+### `startRecording(Region region, String path)`
+
+Starts a streaming GIF recorder on `region` writing to `path`, with default 200 ms polling and `TestRecorder.THAMES_MODE` (4×) playback. Returns the `TestRecorder` — call `stop()` when done to finalise the file.
+
+**Parameters**
+
+- `region` — the region to record.
+- `path` — absolute path of the GIF file to write.
+
+**Returns** `TestRecorder` — the started recorder; call `stop()` to finalise.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void recordTransferFlow(Region transferPanel) {
+    TestRecorder rec = captureManager.startRecording(
+        transferPanel, "reports/transfer_flow.gif");
+    runTransferFlow();  // your test steps
+    rec.stop();          // finalises the GIF and returns its path
+}
+```
+
+</CodeWindow>
+
+### `startRecording(Region region, String path, int pollIntervalMs, double speedup)`
+
+Same as the two-argument overload, with explicit polling interval and playback speedup. Frames are encoded and flushed to disk immediately — RAM stays flat regardless of recording duration.
+
+**Parameters**
+
+- `region` — the region to record.
+- `path` — absolute path of the GIF file.
+- `pollIntervalMs` — delay between two consecutive grabs, in milliseconds. Lower = more frames, heavier GIF. Default `200` catches mouse-speed transitions cleanly.
+- `speedup` — playback acceleration factor. `1.0` = real-time. `THAMES_MODE = 4.0` = 60-second test plays back in 15. `10.0` = full Yakety Axe (Chet Atkins, 1965).
+
+**Returns** `TestRecorder` — the started recorder.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void recordLongStatementScrollAt10x(Region panel) {
+    // Long test, tight bandwidth — poll less frequently, play back faster.
+    TestRecorder rec = captureManager.startRecording(
+        panel, "reports/statement_scroll.gif", 400, 10.0);
+    scrollThroughEntireStatement();
+    rec.stop();
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="The GIF encoder holds a 60 ms floor on delay">
+  Windows Photos and several browser GIF renderers silently clamp any per-frame delay below six centiseconds to zero — making the whole sequence flash past in well under a second. The recorder holds the floor at 60 ms so the Thames Mode chase still looks like a chase, not a frame burst.
+</Aside>
+
+### `showAutoClosingPopup(String message, int durationMillis)`
+
+Shows a centred, always-on-top Swing popup with `message` that closes itself after `durationMillis`. Unlike that Windows update notification, this one actually closes when it says it will. Non-blocking — returns immediately. Safe to call from any thread.
+
+**Parameters**
+
+- `message` — text rendered inside the popup label.
+- `durationMillis` — lifetime of the popup in milliseconds before it auto-disposes.
+
+**Returns** `void`.
+
+<CodeWindow title="TestRunListener.java">
+
+```java
+void announceScenarioStart(String scenarioName) {
+    captureManager.showAutoClosingPopup(
+        "Starting: " + scenarioName, 3000);
+}
+```
+
+</CodeWindow>
+
+### `showCountdownPopup(String message, int seconds)`
+
+Shows a popup with `message` and a live countdown from `seconds` down to zero, then auto-closes. The only timer that ever shipped on time — partly because it has no dependencies, partly because Swing's `Timer` is older than most of your tests. Useful before destructive operations or during human-in-the-loop debug sessions.
+
+**Parameters**
+
+- `message` — prefix rendered before the live remaining-seconds counter.
+- `seconds` — initial countdown value in whole seconds.
+
+**Returns** `void`.
+
+<CodeWindow title="AdminTest.java">
+
+```java
+void warnBeforeDropDatabase() {
+    captureManager.showCountdownPopup(
+        "Dropping DB in", 10);
+    // The human operator has 10 seconds to Ctrl-C if this is wrong.
+}
+```
+
+</CodeWindow>
+
+## Killer features
+
+### `startRecording` + `TestRecorder` — bounded-RAM streaming GIF with Thames Mode
+
+Every real integration test wants a video for post-mortem review. Real video encoding brings h.264, ffmpeg, codec licences, browser compatibility headaches. Animated GIF is the universal denominator — playable in any browser, embeddable in Jira/Slack/email/anywhere, zero decoder to install. The catch: naive GIF encoders buffer every frame in RAM and OOM your JVM after ten minutes of recording. This one streams every frame to disk the instant it is grabbed — you can record an entire integration suite without buffering a single megabyte beyond one frame at a time.
+
+<CodeWindow title="TransferTest.java">
+
+```java
+class TransferTest extends ScreenOperationsConfig {
+
+    @Test
+    void transferFlowRecordedForReview() {
+        Region loginPanel = // ... find the panel
+
+        // Start recording — thread runs in background, frames flush live.
+        TestRecorder rec = captureManager.startRecording(
+            loginPanel, "reports/transfer_flow.gif");
+
+        loginPage.enterCredentials("alice", "s3cret");
+        transferPage.pickAccount("checking");
+        transferPage.typeAmount("129.90");
+        transferPage.confirm();
+
+        // Stop returns the finalised GIF path. THAMES_MODE plays back at 4x.
+        String gif = rec.stop();
+        System.out.println("Recording saved: " + gif);
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Manual repro of a QA bug takes fifteen minutes. Watching a 15-second GIF of the automated repro takes fifteen seconds. Multiply by the number of times a manager needs to see a failure and the ROI is inescapable.
+
+**Which primitive makes it possible.** `ImageIO.getImageWritersByFormatName("gif").next()` — Java's built-in GIF encoder, wired to a `FileImageOutputStream` opened once at `start()` and closed at `stop()`. Each frame writes into the same open stream via `writer.writeToSequence(...)` — no in-memory accumulation, no re-encoding at the end. The NETSCAPE 2.0 application extension is manually injected into the metadata so the GIF loops forever in every viewer.
+
+**Playback speeds you actually want:**
+
+| Speedup | Use case |
+|---------|----------|
+| `1.0` | Real-time playback — you enjoy watching your own test |
+| `4.0` = `THAMES_MODE` (default) | 60-second test plays back in 15. Sufficient for triage, deliberately too fast for nostalgia |
+| `10.0` | Full Yakety Axe (Chet Atkins, 1965). For when the manager only has ten seconds between meetings |
+
+### `captureOnError` — the pair that saves you at 3 AM
+
+CI failures at 3 AM leave you two hours later staring at a stacktrace with no idea what the screen looked like at the moment things went sideways. This method captures the current active region *plus* writes a sibling `.txt` with the throwable's class, message, and full stacktrace. Two artefacts, one file pair, everything you need to diagnose the failure without re-running.
+
+<CodeWindow title="LoginTest.java">
+
+```java
+@Test
+void loginFlowWithPostMortem() {
+    try {
+        sm.clickOn("login.png");
+        sm.typeText("alice");
+        sm.clickOn("submit.png");
+        sm.waitForElement("dashboard_logo.png", 10);
+    } catch (Throwable t) {
+        // Pair on disk: error_<timestamp>.png + error_<timestamp>.txt
+        captureManager.captureOnError(t, "reports/failures/");
+        throw t;
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Reproducing an intermittent 3 AM CI failure is expensive. Sometimes you cannot reproduce it at all — an animation-timing race, a dependency service that flaked once. The post-mortem pair is the only chance you have to understand a one-off failure without re-running.
+
+**Which primitive makes it possible.** No new OculiX API — `region.getScreen().capture(region)` for the PNG, `Throwable.getStackTrace()` for the sidecar text, `Files.write(...)` for the atomic disk write. The novelty is bundling them at the same timestamp so a reviewer can pair them by name in the file listing without thinking.
+
+### `captureUntilStable` — capture the moment the screen decides it is done
+
+The classic mistake in visual test authoring: `Thread.sleep(2000)` before capturing, get bitten when the animation takes 2.5 seconds and the PNG shows half a modal. This method inverts the logic — poll the region and capture only when two consecutive frames are byte-identical for a chosen quiet window.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void snapshotFullyRenderedStatement(Region statementPanel) {
+    // The statement page renders top-down, row-by-row, over ~5 seconds.
+    // Capture only once nothing has moved for 2 seconds.
+    String path = captureManager.captureUntilStable(
+        statementPanel, 2000, 30000, "reports/statement/");
+    // path always exists — even on timeout, the final frame is returned.
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Animated UIs and lazy-loaded grids defeat sprite-based waits. You either guess at a sleep, or you sleep too long. Stability detection captures exactly the frame after the last thing moved.
+
+**Which primitive makes it possible.** Consecutive `region.getScreen().capture(region)` calls encoded to PNG bytes via `ImageIO.write` into a `ByteArrayOutputStream`, then `java.util.Arrays.equals(prev, curr)`. Simple, deterministic, no reference image required.
+
+## Pitfalls
+
+<Aside type="caution" title="The mouse cursor is not rendered in captures">
+  Java AWT capture reads the framebuffer directly; the cursor is an OS-level overlay drawn by the compositor. Both `captureRegion` and `startRecording` produce cursor-free artefacts. If you need the cursor position visible in a report, draw a crosshair yourself with `captureWithCrosshair(region, x, y, savePath)` where `(x, y)` is the click target. This is by design, not a bug.
+</Aside>
+
+<Aside type="caution" title="`captureUntilStable` uses strict byte comparison">
+  Two frames are considered "the same" only if their PNG bytes match exactly. A single-pixel colour drift on a distant part of the region resets the stable timer. If your region has a background clock or a live activity dot, capture a sub-region excluding it, or accept a longer overall `maxMs` and tune `stableMs` down.
+</Aside>
+
+<Aside type="caution" title="Swing popups block the AWT event thread on their own scheduler">
+  `showAutoClosingPopup` and `showCountdownPopup` dispatch onto `SwingUtilities.invokeLater` and rely on the AWT event thread. In a fully headless CI runner without a display server, they log an error and return without showing anything. Guard with `GraphicsEnvironment.isHeadless()` if you conditionally rely on them.
+</Aside>
+
+<Aside type="caution" title="The GIF recorder needs an explicit `stop()`">
+  If you forget to call `rec.stop()`, the GIF file is never finalised — the trailing bytes that mark the end of the animation are never written. Some viewers will still display the frames that were flushed; others will refuse to open the file entirely. Wire `stop()` into your `@AfterMethod` / `@After` unconditionally, even on failure.
+</Aside>
+
+<Aside type="caution" title="Timestamp collisions inside the same millisecond">
+  Two captures dispatched within the same millisecond will collide on the filename (`capture_<yyyyMMdd_HHmmss_SSS>.png`). Rare in real test flows (Java IO alone takes longer than 1 ms), but possible in tight parallel loops. If you loop `captureRegion` in a synchronous tight loop, add a per-iteration suffix or drop `Thread.sleep(1)` between calls.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="ClickManager"
+    description="Draw a crosshair at the exact click point right after clickOn — captureWithCrosshair is the companion of every click debug session."
+    href="/managers/clicking/"
+  />
+  <LinkCard
+    title="WaitManager"
+    description="Pair captureOnError with waitForElement's own failure path — the wait times out, you capture the last known state, the sidecar shows why."
+    href="/managers/waiting/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade that exposes captureFullScreen, logInfo, logError, and the two popup methods without holding a separate CaptureManager reference."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How CaptureManager reads its target Region from ScreenOperationsConfig's ThreadLocal and what a `null` region argument actually resolves to."
+    href="/architecture/"
+  />
+</CardGrid>

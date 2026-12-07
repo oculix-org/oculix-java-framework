@@ -1,0 +1,350 @@
+---
+title: TypeManager
+description: Type, paste, and insert text into image-located fields — the keyboard side of the framework.
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`TypeManager` owns every keystroke the framework sends to the active
+`Region`. Four methods, no overloads.
+
+**The four methods at a glance:**
+
+- `typeText(text)` — types a string into whatever field has focus.
+- `typeTextWithEnter(text)` — same, then presses Enter to submit.
+- `pasteText(text)` — clipboard injection; survives accents and emoji.
+- `insertText(image, text)` — locates a field by image, types into it.
+
+**What this Manager does NOT own:**
+
+- Giving focus to a field — that's [`ClickManager.clickOn`](/managers/clicking/).
+- Asserting the field now reads the typed value — that's
+  [`OCRManager`](/overview/) or a `waitFor` on a confirmation sprite.
+- Sending raw key combos like `Ctrl+S` — those go through the underlying
+  OculiX `Region.type(modifiers, key)` API, not surfaced here.
+- Clearing a field before typing — caller's responsibility (a triple-click
+  or `Ctrl+A` first).
+
+**When to reach for it:** whenever a DemoBank field is focused (or about
+to be located by image) and you need characters in it. The choice
+between `typeText` and `pasteText` is the choice between *simulate a
+keyboard* and *paste from clipboard* — accents and non-ASCII characters
+push you toward `pasteText`.
+
+## How it works under the hood
+
+All four methods funnel through the active `Region` held in the
+parent's `ThreadLocal<Region>`. Concretely:
+
+<Steps>
+
+1. ### Resolve the active region
+   `screenHolder.get()` returns the `Region` the parent
+   `ScreenOperationsConfig` set for the current thread. This is the
+   target of every keystroke.
+
+2. ### Silence OculiX's standard output
+   `executeWithSilencedLogs` swaps `System.out` for a no-op
+   `PrintStream` for the duration of the call, so the underlying
+   engine's per-keystroke chatter doesn't drown the test log. SLF4J
+   logging is untouched.
+
+3. ### Delegate to the OculiX primitive
+   - `typeText` / `typeTextWithEnter` / `insertText` → `Region.type(...)`,
+     which drives `java.awt.Robot` keystroke by keystroke.
+   - `pasteText` → `Region.paste(...)`, which sets the system clipboard
+     and synthesises `Ctrl+V` (or `Cmd+V` on macOS).
+
+4. ### Sleep a bit
+   `typeText` and `typeTextWithEnter` sleep before and after typing —
+   300 ms per character minimum on `typeText`, 500 ms before and 1 s
+   after on `typeTextWithEnter`. The delays absorb UI re-renders that
+   sometimes lag a fraction of a second behind the last keystroke.
+
+5. ### Log the outcome
+   One INFO line per successful call, one ERROR line on failure. No
+   stack traces unless the failure is fatal; `TypeManager` swallows
+   most exceptions so a flaky field doesn't abort the whole test.
+
+</Steps>
+
+<Aside type="note" title="Why the sleeps">
+  The 300 ms-per-character lower bound on `typeText` is deliberate. It
+  keeps the framework readable in screen recordings and gives the
+  application time to react between keystrokes. If your suite needs
+  faster typing, prefer `pasteText` — it's one paste event, no per-key
+  pacing.
+</Aside>
+
+## Method reference
+
+### `typeText(String text)`
+
+Types `text` into whatever element currently holds keyboard focus.
+This is the bread-and-butter call: you'll use it for usernames,
+passwords, search queries, and any other plain ASCII input. It assumes
+focus is already where you want the characters to land — pair it with
+a preceding `clickManager.clickOn(...)` on the target field.
+
+**Parameters**
+
+- `text` — `String`, the literal characters to type. ASCII and most
+  Latin-1 characters work reliably. Non-ASCII (accents, CJK, emoji)
+  may be mistyped by the underlying `AWT.Robot`; switch to
+  `pasteText` for those.
+
+**Returns** `void` — nothing. The method swallows runtime exceptions
+and logs an ERROR line; it does not throw on failure. If you need to
+assert the typed value reached the field, follow with a wait on a
+confirmation sprite.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+clickManager.clickOn("username_field.png");
+typeManager.typeText("alice@demobank.test");
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Focus is the caller's job">
+  `typeText` does not click anything. If no field has focus when you
+  call it, the keystrokes go to whatever the OS thinks is foreground
+  — often the IDE window running your test. Always click into the
+  target field first.
+</Aside>
+
+### `typeTextWithEnter(String text)`
+
+Types `text` then immediately presses `Enter`. Use it for forms that
+submit on Enter (search bars, single-field login dialogs, JSON command
+prompts) or any flow where the next step is "press Enter to confirm".
+The 500 ms pre-sleep and 1 s post-sleep give the target app room to
+process the submission before the next test action runs.
+
+**Parameters**
+
+- `text` — `String`, the characters to type before the Enter press.
+  May be `null` or empty — in that case, only the Enter key is sent,
+  which is the documented way to "press Enter once" through this
+  Manager.
+
+**Returns** `void` — nothing. The method wraps the inner call in a
+`try/finally` that always restores `Settings.TypeDelay` to its
+previous value, so a global delay tweak is never leaked.
+
+**Throws** `RuntimeException` — if the underlying `Region.type` call
+fails (genuinely unusual; the `Region` is unreachable, the JVM has no
+Robot, etc.). Unlike `typeText`, this one does propagate.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+clickManager.clickOn("amount_field.png");
+typeManager.typeTextWithEnter("50");
+// Form submits on Enter — no need to click confirm_button.png.
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Differs from typeText">
+  `typeTextWithEnter` is `typeText` + Enter + a longer post-sleep.
+  When the form does NOT submit on Enter, prefer plain `typeText`
+  followed by an explicit `clickManager.clickOn("confirm_button.png")`.
+</Aside>
+
+### `pasteText(String text)`
+
+Sets the system clipboard to `text`, then synthesises a paste shortcut
+(`Ctrl+V` on Windows/Linux, `Cmd+V` on macOS) against the focused
+field. The whole string lands in one event — no per-keystroke pacing —
+which makes this the right call for long strings, accented characters,
+emoji, and any input where `typeText` produces garbled output.
+
+**Parameters**
+
+- `text` — `String`, the characters to put on the clipboard and paste.
+  Anything Java can hold in a `String` is fair game; the OS clipboard
+  preserves UTF-16 cleanly.
+
+**Returns** `void` — nothing. Like `typeText`, exceptions are caught
+and logged at ERROR level; no throw. The clipboard is left containing
+`text` after the call — relevant if your test or the application is
+sensitive to clipboard state.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+clickManager.clickOn("recipient_name_field.png");
+typeManager.pasteText("Elodie Francois-Megere");
+// AWT.Robot would mistype the accented characters. Paste lands them verbatim.
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Clobbers the clipboard">
+  `pasteText` overwrites the user's clipboard contents. If the test
+  runs on a machine a human is also using (CI runners are fine;
+  developer workstations are not), warn them or restore the clipboard
+  yourself.
+</Aside>
+
+### `insertText(String imagePath, String text)`
+
+Locates the field on screen by matching `imagePath`, focuses it, and
+types `text` into it — all in one call. Internally it delegates to
+OculiX's `Region.type(Pattern, String)`, which is roughly "find this
+image, click it, then type". Use it when the field is identifiable by
+a recognisable sprite (a labelled input, a distinct icon, a button
+with a text-entry cursor) and you want one line of test code instead
+of two.
+
+**Parameters**
+
+- `imagePath` — `String`, the path to the PNG sprite of the field.
+  Resolved relative to the test resources directory by default, in
+  line with the rest of the framework.
+- `text` — `String`, the characters to type after the field is
+  located. Per-keystroke delay is forced to 0 for this call, since
+  the find step already dominates the latency.
+
+**Returns** `void` — nothing. On `FindFailed`, an ERROR line is
+logged with the image path and the method returns silently. No
+exception escapes — if you need a hard fail when the field is
+absent, follow with a `waitManager.waitForElement` assertion.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+typeManager.insertText("amount_field.png", "50");
+// One line for: locate the amount field, click into it, type 50.
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="No throw on missing image">
+  `insertText` silently logs and continues if the image isn't found
+  — handy for resilient tests, dangerous if you assumed the field was
+  there. Use it when the field is reliably present; reach for the
+  `clickOn` + `typeText` pair otherwise.
+</Aside>
+
+## Killer features
+
+### `insertText` — click + type, in one call
+
+The everyday DemoBank pattern is "click the field, then type into it".
+Two calls, two image lookups (the field sprite for the click, then the
+text for the typing). `insertText` collapses that into a single OculiX
+primitive: the engine finds the field once, clicks it, and types
+immediately — saving you a redundant find and shaving real time off a
+form-heavy test.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+// The verbose two-step pattern:
+clickManager.clickOn("amount_field.png");
+typeManager.typeText("50");
+clickManager.clickOn("recipient_field.png");
+typeManager.typeText("savings_account");
+
+// The one-line equivalent:
+typeManager.insertText("amount_field.png", "50");
+typeManager.insertText("recipient_field.png", "savings_account");
+```
+
+</CodeWindow>
+
+**Why it exists** — every form-driven flow has the same shape: locate
+field, type. Building the click separately means OculiX scans the same
+region twice on every field, which adds up over a hundred-field test
+suite. `insertText` halves the find cost.
+
+**Which OculiX primitive makes it possible** — `Region.type(Pattern p,
+String text)`, the two-argument overload of `type`. It's a single
+engine call that does the find, the click, and the typing without
+returning control between steps.
+
+### `pasteText` — for everything `typeText` mistypes
+
+`typeText` runs through `java.awt.Robot`, which keystroke-maps against
+the host's current keyboard layout. If your runner has an AZERTY
+layout but the test was developed on QWERTY, `typeText("amount")`
+sends `qmount`. Accented characters and emoji are even worse — Robot
+has no protocol for them. `pasteText` sidesteps the whole keyboard-map
+problem by going through the clipboard.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+// Test machine has French AZERTY. AWT.Robot would butcher this.
+typeManager.pasteText("Releve d'operations - juin 2026");
+
+// Search the statement for a tagged transaction.
+clickManager.clickOn("search_field.png");
+typeManager.pasteText("Coffee with Joao (PT)");
+```
+
+</CodeWindow>
+
+**Why it exists** — international keyboards, accents, emoji,
+right-to-left scripts, long strings where per-keystroke pacing wastes
+seconds. All of them push you to clipboard injection.
+
+**Which OculiX primitive makes it possible** — `Region.paste(String)`,
+which puts the text on the system clipboard and emits the platform's
+paste shortcut as a single event.
+
+## Pitfalls
+
+<Aside type="caution" title="No focus, no characters">
+  `typeText`, `typeTextWithEnter`, and `pasteText` send keystrokes to
+  whatever has focus. They do not give focus themselves. Always click
+  into the target field first — or use `insertText` if you want
+  focus-and-type in one call.
+</Aside>
+
+<Aside type="caution" title="typeText swallows failures">
+  `typeText`, `pasteText`, and `insertText` catch their own exceptions
+  and log an ERROR line instead of throwing. A test that relies on a
+  typed value reaching the field MUST follow up with a wait or an
+  assertion on a downstream sprite — otherwise a silent miss-type
+  passes as success.
+</Aside>
+
+<Aside type="caution" title="Clipboard side effects">
+  `pasteText` leaves the typed text on the system clipboard. If your
+  test runs as part of a developer workflow (not a CI runner), the
+  developer's clipboard contents are gone. Restore them explicitly if
+  that matters.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="ClickManager"
+    description="Get focus into the field before TypeManager types into it."
+    href="/managers/clicking/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The facade — call typeManager methods via screenOperationsManager if you prefer."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How the ThreadLocal<Region> model makes TypeManager safe across parallel sessions."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Cookbook"
+    description="Full DemoBank login + transfer + statement scenarios, with realistic typing flows."
+    href="/reference/cookbook/"
+  />
+</CardGrid>

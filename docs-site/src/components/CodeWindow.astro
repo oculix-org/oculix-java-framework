@@ -1,0 +1,20 @@
+---
+// macOS-style code window — three coloured dots in the header,
+// titled tab, navy gradient background, purple/cyan glow border.
+// Wrap any code block (single or multiple) inside the slot.
+interface Props {
+  title?: string;
+}
+const { title = 'code' } = Astro.props;
+---
+<div class="oculix-code-window">
+  <div class="oculix-code-header">
+    <span class="oculix-code-dot r" aria-hidden="true"></span>
+    <span class="oculix-code-dot y" aria-hidden="true"></span>
+    <span class="oculix-code-dot g" aria-hidden="true"></span>
+    <span class="oculix-code-title">{title}</span>
+  </div>
+  <div class="oculix-code-body">
+    <slot />
+  </div>
+</div>

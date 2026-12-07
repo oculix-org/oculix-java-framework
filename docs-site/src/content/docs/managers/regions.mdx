@@ -1,0 +1,405 @@
+---
+title: RegionManager
+description: Locate regions relative to images, scroll to find image or text, extract text near an anchor, click a table cell by row/column via OCR.
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`RegionManager` owns every operation that reads a *sub-region* of the active screen: finding a region relative to an image, scrolling until a target appears, extracting text near an anchor, or navigating a table by *"click at the intersection of row X and column Y"* via OCR. In a real suite, this is the Manager that turns *"I need what's below that heading"* or *"click the Quantity cell of the Widget-42 row"* into a working test line without a single pixel offset.
+
+**The eight methods at a glance:**
+
+- `findRegionBelow(imagePath, height)` — locate a region flush below an anchor image.
+- `validateRegion(imagePath, errorMessage, height)` — same, with a logged error on miss.
+- `performScrollAndFind(referenceImagePath, targetImagePath, scrollDistance, maxAttempts, direction)` — scroll a region up/down/left/right until an image appears.
+- `performScrollAndFind(referenceImagePath, targetImagePath, scrollDistance, maxAttempts)` — downward-only overload with a strict similarity floor.
+- `performScrollAndFindText(referenceImagePath, targetText, scrollDistance, maxAttempts)` — scroll a region downward until OCR text appears.
+- `scrollVerticallyFromLeft(xRatioFromLeft, scrollRatio, directionUp)` — touch-style vertical drag inside the active region.
+- `extractTextNearImage(imagePath, similarity, marginX)` — read text to the left of an image via Tesseract OCR.
+- `clickOnInputByRowAndColumn(uniqueColumn, rowIdentifierText, columnHeaderText)` — locate a table cell by row and column via OCR and click.
+
+**What this Manager does NOT own:**
+
+- Waiting for an image itself — that's [`WaitManager`](/managers/waiting/), which `RegionManager` delegates to for its own image checks.
+- Reading OCR text at a given position — see [`OCRManager`](/managers/ocr/), which powers `performScrollAndFindText` and `clickOnInputByRowAndColumn` internally.
+- Dispatching the final click on a matched sprite — that's [`ClickManager`](/managers/clicking/). The intersection click in `clickOnInputByRowAndColumn` bypasses it and uses a bare `Region(x, y, 1, 1).click()`.
+
+**When to reach for it:** any time you need to navigate *"relative to something visual"* — below a heading, inside a scrollable, at the intersection of a row and column — rather than at fixed pixel coordinates.
+
+## How it works under the hood
+
+Every method resolves a target `Region`, then either builds a new one relative to a match or drives OculiX gestures to move within it.
+
+<Steps>
+
+1. ### Resolve the active region
+   Most methods call `screenHolder.get()` — the `ThreadLocal<Region>` set by `ScreenOperationsConfig`. Two methods (`scrollVerticallyFromLeft`, `clickOnInputByRowAndColumn`) call the private `activeRegion()` helper, which returns `screenHolder.get()` under VNC mode and `App.focusedWindow()` otherwise.
+
+2. ### Locate the anchor
+   The anchor image is resolved via `screenHolder.get().find(...)` or via `WaitManager` delegation. The resulting `Match` gives the coordinates the Manager builds its new `Region` from.
+
+3. ### Build the sub-region or drive gestures
+   For `findRegionBelow` and `extractTextNearImage`, the Manager returns a `new Region(...)` positioned relative to the match. For scroll methods, it enters a loop that alternates between visibility checks and OculiX gestures: `wheel(Mouse.WHEEL_UP/DOWN, 20)` for vertical scroll, `dragDrop(...)` for horizontal or touch-style vertical.
+
+</Steps>
+
+Two cross-cutting behaviours to know:
+
+- **`setFastDragDelays()`** — before every scroll iteration, the Manager sets `Settings.DelayBeforeMouseDown`, `DelayBeforeDrag`, and `DelayBeforeDrop` to `0.2` seconds. This mutates global OculiX settings for the remainder of the JVM, unless another Manager overwrites them.
+- **OCR PSM switching** — `extractTextNearImage` temporarily sets `ScreenOperationsManager.ocrOptions.setPsm(6)` (single-block mode), runs the OCR, then resets to `11` (sparse-text mode). Other threads doing OCR concurrently on the same JVM read whichever mode was in effect at the moment of their own call.
+
+## Method reference
+
+### `findRegionBelow(String imagePath, int height)`
+
+Locates a region flush below a reference image. Waits up to five seconds (fixed) for `imagePath`; on match, returns a region with the anchor's X and width, its Y + H as the new Y, and `height` as the new H.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite serving as the vertical anchor.
+- `height` — height in pixels of the region built beneath the image.
+
+**Returns** `Region` — the new region below the image, or `null` when the anchor cannot be located within the five-second wait.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void openBalancePanel() {
+    Region balancePanel =
+        regionManager.findRegionBelow("balance_header.png", 200);
+    if (balancePanel != null) {
+        clickManager.clickOn("expand_arrow.png");
+    }
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Hard-coded five-second wait">
+  The internal `waitManager.waitForElement(imagePath, 5)` is baked in. If your anchor image sometimes takes eight seconds to render, this method silently returns `null` before the anchor appears. Call `waitForElement` with your own timeout first if your anchor can be slow.
+</Aside>
+
+### `validateRegion(String imagePath, String errorMessage, int height)`
+
+Convenience wrapper around `findRegionBelow`. Same behaviour, plus an `ERROR`-level log of `errorMessage` when the returned region is `null`. Use in test flows where a missing region should stand out in the log without an early throw.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `errorMessage` — free text logged at `ERROR` on miss.
+- `height` — height in pixels of the region built beneath the image.
+
+**Returns** `Region` — same contract as `findRegionBelow`, with the extra logged error on `null`.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+Region accountsList = regionManager.validateRegion(
+    "accounts_header.png",
+    "Accounts list header missing — page not loaded?",
+    400);
+```
+
+</CodeWindow>
+
+### `performScrollAndFind(String referenceImagePath, String targetImagePath, int scrollDistance, int maxAttempts, String direction)`
+
+Scroll a region up, down, left, or right until a target image appears, or up to `maxAttempts` iterations. Uses `waitManager.waitForElementWithSimilarity(targetImagePath, 5, 0.90)` on each iteration.
+
+**Parameters**
+
+- `referenceImagePath` — path to the image that anchors the scrollable region.
+- `targetImagePath` — path to the image to bring into view.
+- `scrollDistance` — drag distance in pixels for `LEFT`/`RIGHT` (ignored for `UP`/`DOWN`, which use `Mouse.WHEEL_UP`/`WHEEL_DOWN` with a fixed count of 20).
+- `maxAttempts` — maximum scroll iterations before giving up.
+- `direction` — one of `"UP"`, `"DOWN"`, `"LEFT"`, `"RIGHT"` (uppercased internally, so `"up"` and `"Up"` also work).
+
+**Returns** `boolean` — `true` when the target image was found before `maxAttempts` ran out, `false` on exhaustion, invalid direction, or internal exception.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void scrollToCheckingRow() {
+    regionManager.performScrollAndFind(
+        "accounts_table_header.png",
+        "checking_account_row.png",
+        100, 20, "DOWN");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Mutates global drag delays">
+  Each scroll iteration calls the private `setFastDragDelays()`, which sets `Settings.DelayBeforeMouseDown = 0.2`, `DelayBeforeDrag = 0.2`, `DelayBeforeDrop = 0.2` for the whole JVM. Parallel tests that expect the OculiX defaults inherit these tighter values until another Manager resets them.
+</Aside>
+
+### `performScrollAndFind(String referenceImagePath, String targetImagePath, int scrollDistance, int maxAttempts)`
+
+Downward-only overload with a stricter contract. Instead of `waitForElement`, uses `region.exists(new Pattern(targetImagePath).similar(0.99), 0.5)` — a `0.99` similarity check with a 500 ms per-iteration budget. Drags the region upward each round to simulate scrolling down.
+
+**Parameters**
+
+- `referenceImagePath` — path to the anchor image.
+- `targetImagePath` — path to the target image.
+- `scrollDistance` — drag distance in pixels applied each iteration.
+- `maxAttempts` — maximum scroll iterations.
+
+**Returns** `boolean` — `true` on match, `false` on exhaustion or internal exception.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+boolean scrollToLastTransaction() {
+    // Downward-only, tight similarity — for rows whose PNG is a perfect crop.
+    return regionManager.performScrollAndFind(
+        "transactions_header.png",
+        "last_transaction_row.png",
+        150, 30);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Hard-coded 0.99 similarity">
+  This overload uses a strict `0.99` threshold. Any anti-aliasing drift, theme change, or one-pixel rendering shift makes the match fail every iteration until `maxAttempts` runs out. Use the five-argument overload with a looser threshold if your target is theme-sensitive.
+</Aside>
+
+### `performScrollAndFindText(String referenceImagePath, String targetText, int scrollDistance, int maxAttempts)`
+
+Downward-only scroll that uses **OCR** rather than image matching for the target. Each iteration calls `ocrManager.waitForTextInRegion(scrollableRegion, targetText)`. On success, highlights the region for `highlightDelay` seconds and returns `true`.
+
+**Parameters**
+
+- `referenceImagePath` — path to the anchor image.
+- `targetText` — text to detect via OCR (Tesseract by default via OculiX).
+- `scrollDistance` — drag distance in pixels applied each iteration.
+- `maxAttempts` — maximum scroll iterations.
+
+**Returns** `boolean` — `true` when OCR finds the text, `false` on exhaustion, `FindFailed`, or `InterruptedException`.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void scrollUntilCustomerRefAppears() {
+    // The customer reference is generated at runtime — no sprite exists for it.
+    regionManager.performScrollAndFindText(
+        "statement_header.png",
+        "REF-4242-CHECKING",
+        150, 30);
+}
+```
+
+</CodeWindow>
+
+### `scrollVerticallyFromLeft(double xRatioFromLeft, double scrollRatio, boolean directionUp)`
+
+Performs a touch-style vertical scroll inside the active region. The start point is at `xRatioFromLeft × region.width` from the left edge, mid-height. The drag length is `scrollRatio × region.height`.
+
+**Parameters**
+
+- `xRatioFromLeft` — horizontal start position as a ratio of region width, `0.0` (left edge) to `1.0` (right edge). `0.1` is a common "grab the scrollbar zone" value.
+- `scrollRatio` — drag length as a ratio of region height, typically `0.3` to `0.5`.
+- `directionUp` — `true` to scroll upward, `false` to scroll downward.
+
+**Returns** `void` — no success/failure signal.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void nudgeStatementDown() {
+    // Drag from 10% left, 40% of height, downward — brings the next batch
+    // of transactions into view without leaving the current viewport.
+    regionManager.scrollVerticallyFromLeft(0.1, 0.4, false);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Returns void — no way to know if it worked">
+  If the drag fails (bad region, focus lost, OS-level gesture rejection), you get an `ERROR` log line but no signal to your test. Follow with a `waitForElement` on an expected post-scroll sprite to confirm the scroll actually happened.
+</Aside>
+
+### `extractTextNearImage(String imagePath, double similarity, int marginX)`
+
+Locates a reference image, then reads text from a region immediately to its **left** using Tesseract OCR word-by-word. Useful when a numeric value or label sits beside a stable icon or label sprite that has no distinctive OCR signature of its own.
+
+**Parameters**
+
+- `imagePath` — path to the anchor image.
+- `similarity` — similarity threshold used to match the anchor.
+- `marginX` — horizontal margin in pixels used to size the OCR region to the left of the anchor. The actual OCR region width is `marginX - 20` — a hard-coded twenty-pixel breathing space is subtracted.
+
+**Returns** `String` — the OCR result joined with single spaces, or the literal `"Image not found"` when the anchor cannot be located.
+
+**Throws** `FindFailed` when the anchor image cannot be matched at the requested similarity.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void readBalanceBeside() throws FindFailed {
+    // The Euro symbol is a stable sprite; the actual amount to its left
+    // is dynamic. OCR it in a 180-pixel margin (nets 160 px after the -20).
+    String balance =
+        regionManager.extractTextNearImage("euro_symbol.png", 0.95, 180);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Temporarily mutates the shared OCR PSM">
+  This method sets `ScreenOperationsManager.ocrOptions.setPsm(6)` (single-block) before reading, then resets to `11` (sparse-text) after. Other threads calling OCR concurrently see the mode that was set at *their* moment of call, not the mode `OCRManager` was configured with. Isolate mixed OCR / `extractTextNearImage` flows on separate threads if the modes matter.
+</Aside>
+
+### `clickOnInputByRowAndColumn(String uniqueColumn, String rowIdentifierText, String columnHeaderText)`
+
+Locates and clicks a table cell defined by the intersection of a row and a column, using only OCR — no coordinates, no fixed sprites for the cells themselves. The most expressive method in the Manager.
+
+The algorithm:
+
+1. Read every word in the active region via `OCR.readWords(currentWindow)`.
+2. Find the anchor header — the first word whose text equals `uniqueColumn` (case-insensitive).
+3. Find the target column header — the first word whose text equals `columnHeaderText` (case-insensitive) **and** whose Y is within 5 pixels of the anchor.
+4. Find the row — the first word whose text contains `rowIdentifierText` (case-insensitive substring).
+5. Click at `(targetHeader.centerX, row.centerY)` via a bare `new Region(clickX, clickY, 1, 1).click()`.
+
+**Parameters**
+
+- `uniqueColumn` — exact text of a column header that appears **once** in the active region. Acts as a vertical anchor to disambiguate multiple tables sharing similar headers.
+- `rowIdentifierText` — partial or full text of the row to target (case-insensitive substring match).
+- `columnHeaderText` — exact text of the column header whose cell to click.
+
+**Returns** `boolean` — `true` on click dispatched, `false` when any of the three matches (anchor, target column, row) is missing, or on internal exception.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void editQuantityOfWidgetRow() {
+    // The Article column appears once in the region — perfect anchor.
+    // The Quantity column shares its Y ± 5 px. The row is "Widget-42".
+    regionManager.clickOnInputByRowAndColumn(
+        "Article", "Widget-42", "Quantity");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="First-match, not best-match">
+  Each of the three loops breaks on the *first* match. If the region contains two columns both labelled `"Quantity"` at different Y values, whichever OCR sees first wins — which depends on read order, not on layout. Pick a `uniqueColumn` that is genuinely unique to the intended table.
+</Aside>
+
+<Aside type="caution" title="Y-tolerance hard-coded at 5 pixels">
+  The column-header alignment tolerance is `5` pixels. On high-DPI screens or with long header labels that shift the baseline, matches can be missed. If your headers wrap or your DPI is unusual, expect false negatives and add an assertion to catch them.
+</Aside>
+
+## Killer features
+
+### `clickOnInputByRowAndColumn` — click a table cell by content, not coordinates
+
+Every real QA suite that touches a table hits the same wall: coordinates change with resolution, sprites change with theme, column ordering can be user-customised. The one thing that stays constant is the *content* — the label of the column header and the identifier of the row. This method reads both via OCR and clicks their intersection, surviving layout shifts, language changes, resolution changes, font-size tweaks, and dynamic column reordering in one call.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+class AccountsPage extends ScreenOperationsConfig {
+
+    void editWidgetQuantity() {
+        // The user story: "Edit the Quantity of the Widget-42 row."
+        // No sprites for cells, no coordinates, no fragile selectors.
+        // Just three strings that map to the visible table structure.
+        boolean clicked = regionManager.clickOnInputByRowAndColumn(
+            "Article", "Widget-42", "Quantity");
+        if (!clicked) {
+            throw new AssertionError(
+                "Widget-42 Quantity cell not found — table structure changed?");
+        }
+        typeManager.typeText("5");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** The alternative — clicking at hard-coded pixel offsets from a row sprite — breaks on every resolution change, every font-size change, every re-order of columns by the user. Coordinates lie; text stays true.
+
+**Which OculiX primitive makes it possible.** `OCR.readWords(Region)` — the raw word-level OCR API from OculiX, exposing per-word bounding boxes. The Manager stitches three matches (anchor, column header, row) using their bounding boxes to compute the click point, and dispatches a `Region(x, y, 1, 1).click()` at the intersection.
+
+### `performScrollAndFindText` — scroll for text you can't sprite
+
+Some targets have no fixed image: a transaction reference, a dynamically generated invoice number, a customer name that changes per run. Traditional scroll-to-find methods fail on them because there is no PNG to match. This method scrolls the region downward and OCRs at each step, treating text as a first-class scroll target.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+class StatementPage extends ScreenOperationsConfig {
+
+    void scrollToReferenceOfLastTransfer(String reference) {
+        // The reference was generated at runtime — no sprite could exist.
+        // OCR-driven scroll finds it by content, not by pixel shape.
+        boolean found = regionManager.performScrollAndFindText(
+            "statement_header.png",
+            reference,
+            150, 40);
+        if (!found) {
+            throw new AssertionError(
+                "Reference " + reference + " never appeared in the statement");
+        }
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Sprite-based scroll requires the target to exist as a known image *before* the run. Runtime-generated content (references, timestamps, dynamic labels) has no such image. OCR bridges the gap — the Manager scrolls, reads, compares, and repeats until the string surfaces.
+
+**Which OculiX primitive makes it possible.** `OCRManager.waitForTextInRegion(Region, String)` — the OCR-scoped wait that runs on a user-specified region rather than the full screen. The Manager wraps it in a scroll loop with the same `dragDrop` gesture as the image-based overload, but replaces the visibility check with the OCR match.
+
+## Pitfalls
+
+<Aside type="caution" title="Two `performScrollAndFind` overloads use different similarity thresholds">
+  The five-argument overload uses `0.90` (loose). The four-argument overload uses `0.99` (paranoid). A test copy-pasted from one call site to the other changes its match strictness without any visible signal. Read the contract before you drop a fourth argument.
+</Aside>
+
+<Aside type="caution" title="`scrollVerticallyFromLeft` returns void">
+  There is no success signal. A gesture that lands on the wrong sub-region, that hits a focus-losing overlay, or that is rejected by the OS logs an `ERROR` line and returns as if nothing happened. Follow with a `waitForElement` on an expected post-scroll sprite to confirm.
+</Aside>
+
+<Aside type="caution" title="`extractTextNearImage` mutates the shared OCR PSM">
+  The method sets `ScreenOperationsManager.ocrOptions.setPsm(6)` for its own read, then resets to `11`. Between those two lines, other threads calling `OCRManager` see PSM `6`. If your suite mixes `extractTextNearImage` with concurrent `waitForText` across parallel VNC sessions, the OCR modes fight each other.
+</Aside>
+
+<Aside type="caution" title="`clickOnInputByRowAndColumn` uses first-match, not best-match">
+  Each of the three loops breaks on the first match. The anchor must be unique in the active region for the intersection to be deterministic. Picking a common column label (`"Amount"`, `"Date"`) that appears in multiple tables will click in the wrong table.
+</Aside>
+
+<Aside type="caution" title="All scroll methods mutate global drag delays">
+  Every scroll call sets `Settings.DelayBeforeMouseDown = 0.2`, `DelayBeforeDrag = 0.2`, `DelayBeforeDrop = 0.2`. These persist for the JVM until another Manager overwrites them. Parallel tests running side-by-side inherit whichever values were set most recently.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="OCRManager"
+    description="The Manager whose waitForTextInRegion powers performScrollAndFindText and whose readWords powers clickOnInputByRowAndColumn."
+    href="/managers/ocr/"
+  />
+  <LinkCard
+    title="WaitManager"
+    description="The Manager RegionManager delegates to for waitForElement inside the image-based scroll loops."
+    href="/managers/waiting/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade that exposes every RegionManager method without holding a separate reference."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How RegionManager reads its target Region from ScreenOperationsConfig's ThreadLocal and delegates to WaitManager and OCRManager at construction."
+    href="/architecture/"
+  />
+</CardGrid>

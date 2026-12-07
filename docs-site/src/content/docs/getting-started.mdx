@@ -1,0 +1,320 @@
+---
+title: Getting started
+description: Prerequisites, Maven setup, and your first working test in ten minutes.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps, FileTree } from '@astrojs/starlight/components';
+import CodeWindow from '../../components/CodeWindow.astro';
+
+By the end of this page you have a Java project that instantiates OculiX, opens a screen, and clicks something. Ten minutes if Java 17 and Maven are already on your PATH, twenty otherwise.
+
+## Prerequisites
+
+<CardGrid>
+  <Card>
+    <img src="/java_logo.svg" alt="Java" style="display:block;width:64px;height:64px;margin:0 auto 16px auto" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">Java 17+</p>
+    The framework and OculiX both compile with Java 17 bytecode. Older JDKs will fail at module-path resolution.
+  </Card>
+  <Card>
+    <img src="/maven_logo.svg" alt="Apache Maven" style="display:block;width:64px;height:64px;margin:0 auto 16px auto" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">Maven 3.9+</p>
+    For dependency resolution and the build lifecycle. Verify with `mvn --version`.
+  </Card>
+  <Card>
+    <img src="/python_logo.svg" alt="Python" style="display:block;width:64px;height:64px;margin:0 auto 16px auto" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">Python 3.11 (optional)</p>
+    Only needed for the PaddleOCR sidecar. Skippable via a Maven profile — see below.
+  </Card>
+  <Card>
+    <img src="/platforms.png" alt="Windows / macOS / Linux" style="display:block;width:128px;height:128px;margin:0 auto 16px auto" />
+    <p style="font-size:1.5rem;font-weight:600;color:var(--sl-color-white);line-height:1.2;margin:0 0 12px 0">Windows, macOS or Linux</p>
+    OculiX ships native binaries for the three platforms. No manual native install required.
+  </Card>
+</CardGrid>
+
+Verify the toolchain in one shot:
+
+<CodeWindow title="terminal">
+
+```bash
+java --version && mvn --version
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Below the minimum?">
+  If either line is missing or below the minimum, install or upgrade before going further. Older JDKs will fail at `--module-path` resolution; older Maven will trip on plugin version metadata.
+</Aside>
+
+## Two ways to start
+
+<CardGrid>
+  <Card title="Option A — Fork the template repository" icon="star">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">The framework repo is set as a **GitHub template**. Click *Use this template* on the repo and you own a fresh Maven project pre-configured with the framework and its dependencies.</p>
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">**Best for**: starting a new automation project from scratch.</p>
+  </Card>
+  <Card title="Option B — Add the dependency to an existing project" icon="puzzle">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">The framework is also published to Maven Central. Add one dependency to your existing `pom.xml` and use `ScreenOperationsManager` directly.</p>
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">**Best for**: integrating into an existing Java codebase.</p>
+  </Card>
+  <Card title="Option C — Download the JAR" icon="download">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">Grab the compiled JAR from [GitHub Releases](https://github.com/oculix-org/oculix-java-framework/releases) and drop it on your classpath. Works with Gradle, Ant, plain `javac`, or any air-gapped environment where Maven Central is not reachable.</p>
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">**Best for**: non-Maven builds, air-gapped setups, quick evaluation.</p>
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Which option does the walkthrough below cover?">
+- **A + B** → the walkthrough works as-is. The template repo just pre-wires the same Maven dependency.
+- **C** → drop the JAR (plus its transitive OculiX deps) on your classpath and skip the Maven steps entirely.
+</Aside>
+
+## Walkthrough
+
+<Steps>
+
+1. ### Add the dependency to `pom.xml`
+
+   The framework transitively pulls the latest OculiX release from Maven Central. The version range `[3.0.4,)` means *"any release from 3.0.4 upwards"* — no manual bump needed when a new OculiX ships.
+
+   <CodeWindow title="pom.xml">
+
+   ```xml
+   <dependency>
+     <groupId>io.github.oculix-org</groupId>
+     <artifactId>oculix-java-framework</artifactId>
+     <version>0.1.0</version>
+   </dependency>
+   ```
+
+   </CodeWindow>
+
+   <Aside type="note" title="Optional PaddleOCR install">
+     `exec-maven-plugin` runs `pip install --user paddleocrserver-powered` during the `process-resources` phase. This installs the PaddleOCR HTTP server locally so `OCRManager` has a higher-accuracy backend to talk to. Skip it with the `skip-paddleocr` Maven profile — details in [PaddleOCR setup](/patterns/paddleocr-setup/).
+   </Aside>
+
+2. ### First build
+
+   From your project root:
+
+   <CodeWindow title="terminal">
+
+   ```bash
+   mvn -B -ntp install
+   ```
+
+   </CodeWindow>
+
+   The first run downloads OculiX (~30 MB), the OpenCV binaries bundled inside it, and the test dependencies. Subsequent runs are sub-second because Maven caches everything.
+
+   You should end with:
+
+   ```text
+   [INFO] BUILD SUCCESS
+   [INFO] Total time: 23.4 s
+   ```
+
+   <Aside type="tip" title="No Python on PATH?">
+     If you see *"Failed to install paddleocrserver-powered"*, add `-Pskip-paddleocr` to your Maven invocation. You can wire up the OCR backend later.
+   </Aside>
+
+3. ### Write your first test
+
+   Create `src/test/java/com/example/FirstTest.java`:
+
+   <CodeWindow title="src/test/java/com/example/FirstTest.java">
+
+   ```java
+   package com.example;
+
+   import com.oculix.framework.managers.ScreenOperationsManager;
+   import org.junit.jupiter.api.Test;
+
+   class FirstTest {
+
+       @Test
+       void screenOpensAndFindsAnImage() {
+           ScreenOperationsManager screen = new ScreenOperationsManager();
+
+           boolean found = screen.waitForElement("submit.png", 10);
+
+           if (!found) {
+               throw new AssertionError("submit.png not found within 10 seconds");
+           }
+       }
+   }
+   ```
+
+   </CodeWindow>
+
+   <Aside type="note" title="What this test does">
+   - **Behaviour** — grabs the primary screen, waits up to 10 s for a PNG sprite named `submit.png`, asserts it was found.
+   - **Naming** — `screen` is a plain field name. Rename it `screenManager`, `ops`, `s`, or whatever reads best.
+   </Aside>
+
+4. ### Provide the sprite
+
+   Capture a PNG of any button visible on your desktop right now. Two options:
+
+   - Use the OculiX IDE (bundled with the OculiX distribution): draw a rectangle around a button, save the PNG.
+   - Snip a rectangle with any screenshot tool, name it `submit.png`.
+
+   Drop the PNG under `src/test/resources/`. Adjust the path in the test if you put the file elsewhere — the framework resolves sprite paths relative to the classpath by default.
+
+5. ### Run the test
+
+   <CodeWindow title="terminal">
+
+   ```bash
+   mvn -B -ntp test -Dtest=FirstTest
+   ```
+
+   </CodeWindow>
+
+   OculiX grabs your primary screen and starts looking for the sprite. JUnit reports green if the sprite was found within 10 seconds, red otherwise.
+
+   <Aside type="danger" title="Hands off the keyboard and mouse">
+     While a real test runs, **do not touch your mouse or keyboard** — the framework drives them. Schedule a coffee, watch the screen behave on its own.
+   </Aside>
+
+</Steps>
+
+## Using Gradle instead of Maven
+
+The framework is a plain Maven Central artifact, so any JVM build tool that talks to Central works. For Gradle, add the dependency in `build.gradle` (Groovy DSL) or `build.gradle.kts` (Kotlin DSL):
+
+<CodeWindow title="build.gradle">
+
+```groovy
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'io.github.oculix-org:oculix-java-framework:0.1.0'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.12.2'
+}
+
+test {
+    useJUnitPlatform()
+}
+```
+
+</CodeWindow>
+
+<CodeWindow title="build.gradle.kts">
+
+```kotlin
+plugins {
+    java
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation("io.github.oculix-org:oculix-java-framework:0.1.0")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
+}
+
+tasks.test {
+    useJUnitPlatform()
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Same as Maven, minus PaddleOCR auto-install">
+- **Run tests** — `./gradlew test`.
+- **Unchanged from the Maven walkthrough** — composition pattern (`screen = new ScreenOperationsManager()`), `.prj` marker file, sprite folder layout.
+- **Not auto-wired in Gradle** — the PaddleOCR `pip install`. Run `pip install --user paddleocrserver-powered` yourself, or skip OCR entirely.
+</Aside>
+
+## Recommended project layout
+
+The framework does not enforce a directory structure — this one falls out of the [Page Object pattern](/patterns/page-object/) naturally and works with the auto-detected project root marker (`.prj`).
+
+<FileTree>
+- your-project/
+  - `.prj`  ← empty marker file; auto-detected by walking up the tree
+  - pom.xml
+  - src/
+    - main/
+      - java/
+        - com/example/pages/
+          - LoginPage.java
+          - DashboardPage.java
+    - test/
+      - java/
+        - com/example/
+          - LoginTest.java
+      - resources/
+        - login/
+          - username_field.png
+          - password_field.png
+          - submit_button.png
+        - dashboard/
+          - logo.png
+</FileTree>
+
+Sprites live next to the pages that use them. Each `Page` class holds a reference to `screen` (composition, not inheritance) and delegates every UI action. See [Page-object pattern](/patterns/page-object/) for the full model.
+
+## Skip PaddleOCR if you don't need OCR
+
+The build attempts `pip install --user paddleocrserver-powered` during the `process-resources` phase. Two ways to skip:
+
+<CardGrid>
+  <Card title="Maven profile" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">Add `-Pskip-paddleocr` to your Maven invocation:</p>
+
+    ```bash
+    mvn install -Pskip-paddleocr
+    ```
+  </Card>
+  <Card title="System property" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">Or set the property directly:</p>
+
+    ```bash
+    mvn install -Dpaddleocr.install.skip=true
+    ```
+  </Card>
+</CardGrid>
+
+<Aside type="note" title="What still works without PaddleOCR?">
+- **Compile-time** — `PaddleOCRHttpClient` is a plain HTTP client. The build passes regardless.
+- **Run-time** — OCR methods that need the server return an error until one is reachable.
+- **Fallback** — OculiX's bundled Tesseract stays available for basic OCR.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="Architecture"
+    description="How ScreenOperationsManager, the six sub-Managers, and the per-thread Region model fit together under the façade."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade in detail — every method available on screen, grouped by sub-Manager."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Page-object pattern"
+    description="How to compose screen into page classes for a real test suite."
+    href="/patterns/page-object/"
+  />
+  <LinkCard
+    title="PaddleOCR setup"
+    description="Install, configure and troubleshoot the optional PaddleOCR sidecar for higher-accuracy OCR."
+    href="/patterns/paddleocr-setup/"
+  />
+</CardGrid>

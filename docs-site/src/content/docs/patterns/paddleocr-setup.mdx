@@ -1,0 +1,220 @@
+---
+title: PaddleOCR setup
+description: Install, configure, and troubleshoot the optional PaddleOCR HTTP sidecar used by OCRManager for higher-accuracy OCR.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+By default, [`OCRManager`](/managers/ocr/) reads text via **Tesseract** — bundled with OculiX, no extra install, works for straight ASCII on high-contrast surfaces. For anything more demanding — multilingual apps, screens rendered by 1990s-era Windows runtimes, low-contrast interfaces, mixed fonts — the framework ships a second backend: a small Python HTTP server wrapping **Baidu PaddleOCR** (yes, that Baidu — the best open-source OCR engine in 2026 shipped from behind the Great Firewall). The Java side talks to it via [`PaddleOCRHttpClient`](https://github.com/oculix-org/oculix-java-framework/blob/main/ocr/PaddleOCRHttpClient.java).
+
+This page covers the install, the runtime lifecycle, and the config knobs.
+
+## Install — the automatic path
+
+The framework's `pom.xml` runs `pip install --user paddleocrserver-powered` during Maven's `process-resources` phase, via the `exec-maven-plugin`. Trigger it with a normal build:
+
+<CodeWindow title="terminal">
+
+```bash
+mvn install
+```
+
+</CodeWindow>
+
+Prerequisites for the auto-install to succeed:
+
+- **Python 3.11 or later** on your `PATH`
+- **pip 22 or later** on your `PATH`
+- Enough disk space for PaddleOCR's model files (~500 MB across languages)
+
+Once the install succeeds, the `paddleocrserver-powered` console script lands in your user site (`~/.local/bin/` on Linux/macOS, `%APPDATA%\Python\PythonXX\Scripts\` on Windows). Add that folder to your `PATH` if it is not there already.
+
+## Install — the opt-out path
+
+You may not want PaddleOCR at all. Reasons that come up:
+
+- Your CI has no Python
+- Your enterprise blocks pip from reaching pypi
+- You do not need OCR at all and just want the build to skip a slow step
+- You already have a PaddleOCR server running elsewhere and just want the Java client to connect
+
+Skip the plugin execution via the built-in Maven profile:
+
+<CodeWindow title="terminal">
+
+```bash
+mvn install -Pskip-paddleocr
+```
+
+</CodeWindow>
+
+Or equivalently, via a system property:
+
+<CodeWindow title="terminal">
+
+```bash
+mvn install -Dpaddleocr.install.skip=true
+```
+
+</CodeWindow>
+
+The Java code still compiles — `PaddleOCRHttpClient` is a standard client that does not depend on the server being installed. The methods that need the server will simply return the standard error response (`success: false`) at runtime until a server is reachable.
+
+## Runtime lifecycle
+
+The framework starts the server lazily, the first time an OCR method that needs it is called.
+
+<Steps>
+
+1. ### First OCR call arrives
+   `OCRManager.waitForText`, `clickOnText`, or `detectTextPairInActiveApp` invokes `PaddleOCRHttpClient.recognize(imagePath)`. The client first calls `isServerAlive()` — a `GET /status` against `http://127.0.0.1:5000` with a 2-second timeout.
+
+2. ### Server not alive → auto-start
+   The client calls `ensureServerRunning()`. That spawns the `paddleocrserver-powered` console script as a subprocess (`ProcessBuilder`), redirecting output to `paddleocr_server.log` in the current working directory.
+
+3. ### 15-second warm-up window
+   PaddleOCR needs about 15 seconds to load its neural-network models on startup. The client sleeps that long, then re-checks `/status`. If the server responds `{"status": "ready"}`, the client proceeds.
+
+4. ### Up to 3 startup retries
+   If the first startup attempt fails (process died prematurely, port collision, missing model files), the client retries up to `MAX_STARTUP_RETRIES = 3` times, sleeping `RETRY_DELAY_MS = 3000` between attempts. Total worst-case startup time: ~54 seconds. Typical success: 15 seconds on the first try.
+
+5. ### Server stays alive for the JVM lifetime
+   The server has no default `/shutdown` endpoint. It runs until you kill it — Ctrl+C in its terminal, `docker compose down`, or the JVM's process tree teardown at exit.
+
+</Steps>
+
+## Configuration constants
+
+Every knob is a compile-time constant in `PaddleOCRHttpClient.java`. Change them and rebuild if the defaults do not fit your environment.
+
+| Constant | Default | Meaning |
+|----------|---------|---------|
+| `OCR_SERVER_HOST` | `127.0.0.1` | Bind interface; loopback only for security |
+| `OCR_SERVER_PORT` | `5000` | Flask default; move it if you have a collision |
+| `OCR_SERVER_WAIT_MS` | `15000` | Startup grace window before health check |
+| `CONNECTION_TIMEOUT_MS` | `5000` | HTTP connect timeout |
+| `READ_TIMEOUT_MS` | `35000` | HTTP read timeout (accounts for slow OCR runs) |
+| `SERVER_CHECK_TIMEOUT_MS` | `2000` | `/status` probe timeout |
+| `MAX_STARTUP_RETRIES` | `3` | How many times to retry an auto-start |
+| `RETRY_DELAY_MS` | `3000` | Backoff between retries |
+
+## Override the launch command
+
+Point the client at a specific Python interpreter (a venv, a Docker container, an entirely different implementation) via `setServerStartCommand(String... command)`:
+
+<CodeWindow title="TestBootstrap.java">
+
+```java
+import com.oculix.framework.ocr.PaddleOCRHttpClient;
+
+// Use a virtualenv binary
+PaddleOCRHttpClient.setServerStartCommand(
+    "/opt/venvs/qa-oculix/bin/paddleocrserver-powered");
+
+// Or invoke the module directly with an explicit Python
+PaddleOCRHttpClient.setServerStartCommand(
+    "python3.11", "-m", "paddleocrserver_powered");
+
+// Or point at a Docker container
+PaddleOCRHttpClient.setServerStartCommand(
+    "docker", "run", "--rm", "-p", "5000:5000",
+    "oculix/paddleocr-server:latest");
+```
+
+</CodeWindow>
+
+The override applies process-wide. Call it once at test bootstrap, before the first OCR method executes.
+
+## Point at a remote server
+
+If your PaddleOCR server runs somewhere other than `127.0.0.1:5000` — a shared instance, a container in the same subnet, a remote GPU box — you can override the server URL by editing the `OCR_SERVER_HOST` / `OCR_SERVER_PORT` constants and rebuilding, or by fronting the shared server with a local reverse proxy (`socat`, `nginx stream`, `ssh -L`) so the Java client keeps talking to `127.0.0.1:5000` transparently.
+
+<Aside type="note" title="Remote GPU is worth the plumbing">
+  PaddleOCR is ~4× faster on a modest CUDA-capable GPU than on any CPU. A single shared GPU server serving five parallel VNC test workers is more cost-effective than five CPU-bound test hosts. The SSH tunnel plumbing is one-time; the OCR speedup pays back every run.
+</Aside>
+
+## What the API returns
+
+Every method the Java client exposes returns a JSON envelope with a boolean `success` flag and either a `results` array or an `error` field.
+
+<CodeWindow title="response.json">
+
+```json
+{
+  "success": true,
+  "results": [
+    {
+      "text": "Order confirmed",
+      "confidence": 0.98,
+      "bbox": [[142, 387], [231, 387], [231, 409], [142, 409]]
+    },
+    {
+      "text": "129.90 €",
+      "confidence": 0.94,
+      "bbox": [[380, 210], [452, 210], [452, 234], [380, 234]]
+    }
+  ],
+  "recognition_time": 0.34
+}
+```
+
+</CodeWindow>
+
+The client offers helpers that hide the JSON:
+
+- `parseTextFromOCRResponse(json)` → `List<String>` of detected texts
+- `parseTextWithConfidence(json)` → `Map<String, Double>` text-to-confidence
+- `findTextCoordinates(json, "confirmed")` → `int[] {x, y, w, h}` or `null`
+- `findAllTextCoordinates(json, "€")` → `List<int[]>` for every occurrence
+- `printOCRStats(json)` → logs histogram of confidence buckets
+
+The `findAllTextCoordinates` method deserves a note: it handles the *"MULTI WORD"* vs *"MULTIWORD"* case by comparing with all whitespace removed. PaddleOCR can and will split a word on a space the human eye does not see, especially on the low-contrast fonts of legacy UIs. This method compensates. Not elegant. Works.
+
+## Troubleshooting
+
+<Aside type="caution" title="Server did not start within 15 seconds">
+  The Python subprocess crashed, or `paddleocrserver-powered` is not on `PATH`, or another service already holds port 5000. Check `paddleocr_server.log` in the current working directory — the framework redirects the subprocess output there. Common causes: pip install did not create the console script (fix: `python -m paddleocrserver_powered` via `setServerStartCommand`), missing PaddleOCR model files (fix: run the server manually once so it downloads them), or a stale server holding the port (fix: `pkill -f paddleocrserver`).
+</Aside>
+
+<Aside type="caution" title="`Invalid or empty PaddleOCR JSON response`">
+  The server responded but with a payload the client could not parse. Usually means the OCR job itself failed — corrupt image, unsupported format, model loading error. Check the returned `error` field in the raw JSON (`recognize` returns the raw JSON) and confirm the image file exists, is a PNG or JPEG, and is under a few megabytes.
+</Aside>
+
+<Aside type="caution" title="Low confidence on legacy UI screens">
+  PaddleOCR is trained mostly on modern typography. Green-on-black terminal screens, old Windows dialog fonts, and heavily aliased pixel fonts can push confidence below 0.7 — the low-confidence bucket. If your suite relies on these UIs, log confidence explicitly via `parseTextWithConfidence` and set your assertion threshold accordingly (`0.6` instead of the implicit `0.9`).
+</Aside>
+
+<Aside type="caution" title="Rate limit (HTTP 429) under load">
+  The Flask server is single-threaded by default. Five parallel VNC test workers hammering OCR simultaneously will queue on the server. Response times climb. If you see systematic HTTP 429 or timeouts under load, either serialise your OCR calls with a semaphore in the test framework, or deploy the server behind Gunicorn / uWSGI with multiple workers.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="OCRManager"
+    description="The Manager that uses this backend — OCRManager routes waitForText, clickOnText, and detectTextPairInActiveApp through this HTTP client."
+    href="/managers/ocr/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="Where PaddleOCRHttpClient sits in the framework's layering and how it is initialised at startup."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Parallel VNC sessions"
+    description="How to size a PaddleOCR server for N parallel VNC workers without hitting rate-limit walls."
+    href="/patterns/parallel-vnc/"
+  />
+  <LinkCard
+    title="Troubleshooting"
+    description="Every OCR-related failure mode we know about, with the fixes."
+    href="/reference/troubleshooting/"
+  />
+</CardGrid>

@@ -2,10 +2,14 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
+// Use the GitHub Pages sub-path only in production builds.
+// In dev (`npm run dev`) the site is served from "/" so URLs stay short.
+const isProd = process.env.NODE_ENV === 'production';
+
 // https://astro.build/config
 export default defineConfig({
   site: 'https://oculix-org.github.io',
-  base: '/oculix-java-framework',
+  base: isProd ? '/oculix-java-framework' : '/',
   trailingSlash: 'ignore',
 
   integrations: [
@@ -15,11 +19,11 @@ export default defineConfig({
         'Java framework on top of OculiX — Manager-based wrappers, page-object friendly.',
 
       logo: {
-        src: './src/assets/logo.svg',
+        src: './src/assets/logo.png',
         replacesTitle: false,
       },
 
-      favicon: '/favicon.svg',
+      favicon: '/favicon.png',
 
       social: [
         {

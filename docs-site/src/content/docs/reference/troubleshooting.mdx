@@ -1,0 +1,176 @@
+---
+title: Troubleshooting
+description: Every failure mode we know about, indexed by symptom, with the diagnostic and the fix.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+Indexed by symptom, not by cause. Look for what you see, follow the diagnostic. Sixteen entries covering the vast majority of tickets against the framework since its first internal release.
+
+## `waitForElement` always misses on a sprite you can see with your eyes
+
+The sprite you captured with the OculiX IDE does not match the pixels on screen, even though they look identical.
+
+**Diagnostic** — capture a `captureWithHighlight` on the search region right before the wait and inspect. You will usually see one of:
+
+- The screen resolution or DPI changed between capture and playback — the sprite is now scaled
+- The theme was different at capture time (dark vs light, high-contrast) — anti-aliasing drift
+- The window was on a different monitor at capture time — sub-pixel rendering differs
+- The sprite includes anti-aliased text that renders differently at another font-hint level
+
+**Fix** — recapture the sprite in the exact conditions where the test will run, or loosen the similarity: `waitForElement(imagePath, timeout, /*similarity=*/0.80)` instead of the default engine similarity. `0.80` tolerates most theme drift; `0.70` is forgiving for anti-alias edges.
+
+## `waitForScreenStable` returns false on animated UIs that never fully settle
+
+The region has a live activity indicator, a rotating spinner, a subtle background animation. Two consecutive captures never match byte-for-byte.
+
+**Diagnostic** — save consecutive captures manually (`captureRegion` in a loop, ten times, 200 ms apart), open in a viewer, spot what is moving.
+
+**Fix** — narrow the region to exclude the animated part. `waitForScreenStable(...)` on a sub-region that excludes the spinner will succeed. If you can't narrow the region, drop `stableMs` to something smaller (500 ms instead of 2 000 ms) and increase `maxMs` to be forgiving.
+
+## `waitForAllImages` returns true immediately, missing sprites you know are hidden
+
+The method ignores the `ThreadLocal<Region>` — it hits a fresh `new Screen()` under the hood. On multi-monitor or VNC setups, it scans the primary screen only.
+
+**Diagnostic** — log `screenHolder.get()` right before the call and compare with `new Screen().getBounds()`. If they differ, you have the bug.
+
+**Fix** — reach for `waitForElement` in a loop over the sprite list, or capture the ROI first and pass it to `region.exists(pattern, 0)` inside your own loop. Document the deviation in the test comment; the framework's `waitForAllImages` behaviour is by design (it races against the primary screen).
+
+## `waitUntilElementVisibleAndClick` ignores its `similarity` argument
+
+You pass `similarity = 0.95`; you observe the internal wait uses the engine default.
+
+**Diagnostic** — read the code, this is documented behaviour: the method logs the similarity value but the underlying `waitForElement(imagePath, timeoutSeconds)` call uses the engine default. Historical wart, not a bug.
+
+**Fix** — split the call: `waitForElement(imagePath, timeout, similarity)` then `clickManager.clickOn(imagePath)` if it returned `true`. Two lines instead of one, but the similarity actually applies.
+
+## `assertElementPresent` returns false silently, test reports pass
+
+The assertion returns `false` on miss, does not throw. If your test runner only fails on thrown exceptions, the assertion is invisible.
+
+**Diagnostic** — check the return value of every `assertElementPresent` call. Wrap in `Assertions.assertTrue(...)` for JUnit or the equivalent for your runner.
+
+**Fix** — the framework's assertion methods **log** the failure at `ERROR` level and return `false`. Only `validateFinalVisualState` throws. Choose deliberately: `assertElementPresent` for probes you want visible in logs but not fatal; `validateFinalVisualState` for the hard gate at the end of a recorded scenario.
+
+## `detectTextPairInActiveApp` misses a label/value pair the human eye sees as aligned
+
+The Y-tolerance defaults are pixel-tight. High-DPI screens, wrapping labels, or slightly-tilted OCR bounding boxes push the vertical delta above 5 px.
+
+**Diagnostic** — enable DEBUG logging on `OCRManager` and look for lines like `dY: label Y=381 vs value Y=387 -> dY=6 (tolerance=5.0)`. The pair is one pixel too far apart.
+
+**Fix** — pass a looser `toleranceY`. `10.0` handles most high-DPI cases. `20.0` handles wrapping labels. Do not go above `30.0` — you start matching unrelated rows.
+
+## OCR quality is atrocious on green-on-black terminal screens
+
+Tesseract's training data is dominated by modern typography. Retro pixel fonts confuse it.
+
+**Diagnostic** — switch to PaddleOCR (`OCRManager` methods that route through `PaddleOCRHttpClient`) and compare confidence via `parseTextWithConfidence`. If PaddleOCR is also below 0.7, the issue is the source pixel resolution.
+
+**Fix** — capture a larger region than the text (add 20 px padding around) so the OCR engine has more context. Preprocess the image via `Region.getScreen().capture().getImage()` and up-scale by 2× with `Graphics2D.SCALE_SMOOTH` before OCR. If nothing works, fall back to sprite matching on the frozen text.
+
+## `PaddleOCR server did not start within 15 seconds`
+
+`ensureServerRunning()` timed out after three attempts.
+
+**Diagnostic** — check `paddleocr_server.log` in the current working directory. Common causes documented in the log:
+
+- `paddleocrserver-powered: command not found` — the pypi package is not installed, or its `~/.local/bin` is not on `PATH`
+- Model download failed at first run — `paddleocrserver-powered` tries to fetch its NN models on first startup; no internet, no server
+- Port 5000 already in use — another Flask app, another test framework, or an orphan server from a previous crash
+
+**Fix** — install manually (`pip install --user paddleocrserver-powered`), verify with `paddleocrserver-powered --help`, then check `netstat -an | grep 5000` for port conflicts. Restart with `pkill -f paddleocrserver` if a stale process remains.
+
+## Parallel VNC test threads step on each other's screens
+
+Two threads set the `ThreadLocal<Region>` but one somehow drives the other's target.
+
+**Diagnostic** — the `ThreadLocal` binding happened on the pool's main thread instead of on the worker. `InheritableThreadLocal` copies the parent's value at thread creation, which is before your `submit(...)` lambda gets a chance to change it.
+
+**Fix** — always set `screenHolder` **inside** the worker's runnable body (which runs on the worker thread), not before `submit(...)`. The recipe in the [Parallel VNC sessions](/patterns/parallel-vnc/) page shows the correct order: `submit(() -> { VNCScreen vnc = ...; ScreenOperationsManager sm = new ScreenOperationsManager(vnc); ... })`.
+
+## `captureRegion` fails silently on a saturated CI runner
+
+The method returns `null`, no exception, no log except `[CaptureManager] captureRegion failed: ...`.
+
+**Diagnostic** — the `savePath` directory is not writable, or the disk is full, or a peer test just wrote a file with the same timestamp.
+
+**Fix** — capture with per-thread directories (`reports/thread_${Thread.currentThread().getId()}/`) and monitor free space in CI. Add a `df -h` step before your test run.
+
+## GIF recording produces a file that some viewers refuse to open
+
+`TestRecorder.stop()` was not called — the file was never finalised. Some viewers show a truncated animation; others error out.
+
+**Diagnostic** — check the file: a valid GIF ends with the trailer byte `0x3B`. A file that ends at any other byte was not properly stopped.
+
+**Fix** — wire `rec.stop()` into your `@AfterMethod` / `@After` **unconditionally**, including in a `try/finally`. If your test crashed hard mid-recording, the trailer was never written. Ship the truncated file with a `.txt` sidecar explaining, or discard it.
+
+## Streaming GIF plays back in a single flash on Windows Photos
+
+Per-frame delay below 60 ms is silently clamped to zero by Windows Photos and several browser renderers.
+
+**Diagnostic** — inspect the GIF metadata: `identify -verbose reports/flow.gif | grep Delay`. If any frame reports `Delay: 0x100`, that is 0.01 seconds, below the clamp.
+
+**Fix** — the framework holds a floor at 60 ms in `TestRecorder.start`. If you have custom code producing GIFs elsewhere, apply the same 60 ms floor. No renderer clamps at or above 60 ms.
+
+## `scrollVerticallyFromLeft` runs but nothing scrolls
+
+The method returns `void`. A failed drag logs at `ERROR` and returns silently.
+
+**Diagnostic** — enable OculiX's own log level (`Settings.ActionLogs = true` briefly) and look for `Settings.DelayBeforeDrag` timing warnings.
+
+**Fix** — the region resolution likely fell back to `App.focusedWindow()` and there was no focused window. Explicitly set the region via `screenHolder.set(myRegion)` before the call, or use `RegionManager.performScrollAndFind(...)` which returns a boolean.
+
+## `clickOnInputByRowAndColumn` clicks the wrong table
+
+The `uniqueColumn` you passed is present in more than one table on the current region.
+
+**Diagnostic** — call `OCR.readWords(activeRegion())` yourself and count occurrences of your `uniqueColumn`. If more than one, the algorithm's first-match rule picks whichever the OCR sees first, which depends on scan order, not layout.
+
+**Fix** — pick a truly unique column header. If the two tables share every header (rare but happens), narrow `screenHolder` to just one table's region before the call, or use a distinguishing sprite as anchor and derive the sub-region with `RegionManager.findRegionBelow(...)`.
+
+## Managers on a `VNCScreen` occasionally lose their remote reference
+
+A `find()` or `click()` on a slow VNC target intermittently throws `NullPointerException` deep in the OculiX call stack — the `VNCScreen` reference has been reset.
+
+**Diagnostic** — this is a known OculiX quirk when a target does not respond quickly enough over RFB. Not a bug in the framework.
+
+**Fix** — the `ScreenOperationsConfig` proxies critical operations through the original `VNCScreen` with a small pre-interaction pause. If your operations still fail intermittently, wrap the call in a retry (2 attempts, 500 ms apart) at the page level. Do not fight the network — pause and retry.
+
+## Test log is flooded with SikuliX INFO messages
+
+`Settings.ActionLogs = false` and `Settings.InfoLogs = false` should keep SikuliX quiet. If you see them anyway, some code path re-enabled them.
+
+**Diagnostic** — search the codebase for `Settings.ActionLogs` and `Settings.InfoLogs` assignments. Any `true` after framework init leaks.
+
+**Fix** — remove the offending assignments, or bracket them in a `try/finally` that restores the original value. If a third-party library re-enables them (some Selenium extensions do), reset them in `@BeforeMethod` on each test.
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="Cookbook"
+    description="Ready-to-copy recipes for the twenty most common flows — login, transfer, table row click, long scroll, error post-mortem, parallel VNC pool."
+    href="/reference/cookbook/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How ScreenOperationsConfig, the ThreadLocal<Region> model, and the tuned SikuliX settings fit together."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Parallel VNC sessions"
+    description="Deep dive into the ThreadLocal pattern and its gotchas — half the tickets in this troubleshooting page are actually parallel-VNC bugs."
+    href="/patterns/parallel-vnc/"
+  />
+  <LinkCard
+    title="PaddleOCR setup"
+    description="Install, config, and troubleshoot the optional PaddleOCR HTTP sidecar — cures most OCR-quality tickets."
+    href="/patterns/paddleocr-setup/"
+  />
+</CardGrid>

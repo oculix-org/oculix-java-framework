@@ -1,16 +1,629 @@
-/*
- * Custom theme tweaks for OculiX Java Framework docs.
- * Kept minimal on purpose — Starlight's defaults are good.
- */
+/* ─────────────────────────────────────────────────────────────
+   OculiX theme — gecko purple + cyan on deep navy
+   ───────────────────────────────────────────────────────────── */
 
 :root {
-  --sl-color-accent-low: #1a3d2e;
-  --sl-color-accent: #2d8659;
-  --sl-color-accent-high: #7fd9a8;
+  --oculix-purple: #a855f7;
+  --oculix-purple-bright: #c084fc;
+  --oculix-cyan: #22d3ee;
+  --oculix-cyan-bright: #67e8f9;
+  --oculix-navy: #0f172a;
+  --oculix-navy-deep: #020617;
+}
+
+:root[data-theme='dark'] {
+  --sl-color-accent-low: #4c1d95;
+  --sl-color-accent: var(--oculix-purple);
+  --sl-color-accent-high: var(--oculix-purple-bright);
+  --sl-color-white: #ffffff;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #475569;
+  --sl-color-gray-5: #1e293b;
+  --sl-color-gray-6: #0f172a;
+  --sl-color-black: #020617;
+  --sl-color-bg-nav: rgba(15, 23, 42, 0.85);
+  --sl-color-bg-sidebar: var(--oculix-navy-deep);
 }
 
 :root[data-theme='light'] {
-  --sl-color-accent-low: #d1f5e3;
-  --sl-color-accent: #1f6b44;
-  --sl-color-accent-high: #0f3d27;
+  --sl-color-accent-low: #ede9fe;
+  --sl-color-accent: #7c3aed;
+  --sl-color-accent-high: #5b21b6;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   D. Background polish — orbs + grain + mesh
+   ───────────────────────────────────────────────────────────── */
+
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -2;
+  background:
+    radial-gradient(600px at 15% 20%, rgba(168, 85, 247, 0.12), transparent 70%),
+    radial-gradient(500px at 85% 30%, rgba(34, 211, 238, 0.10), transparent 70%),
+    radial-gradient(700px at 50% 90%, rgba(168, 85, 247, 0.08), transparent 70%);
+}
+
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0.035;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+:root[data-theme='light'] body::after { opacity: 0.02; }
+
+/* ─────────────────────────────────────────────────────────────
+   A. Hero — animated gecko glow + CTA
+   ───────────────────────────────────────────────────────────── */
+
+@keyframes oculix-pulse {
+  0%, 100% {
+    filter: drop-shadow(0 0 30px rgba(168, 85, 247, 0.45))
+            drop-shadow(0 0 60px rgba(34, 211, 238, 0.25));
+  }
+  50% {
+    filter: drop-shadow(0 0 50px rgba(34, 211, 238, 0.55))
+            drop-shadow(0 0 90px rgba(168, 85, 247, 0.35));
+  }
+}
+
+.hero img {
+  animation: oculix-pulse 4s ease-in-out infinite;
+}
+
+.hero h1 {
+  background: linear-gradient(135deg, var(--oculix-purple-bright) 0%, var(--oculix-cyan-bright) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.hero .tagline {
+  font-size: 1.25rem;
+  line-height: 1.5;
+  color: var(--sl-color-gray-2);
+}
+
+/* CTAs */
+.sl-link-button[data-variant='primary'] {
+  background: linear-gradient(135deg, var(--oculix-purple) 0%, var(--oculix-cyan) 100%);
+  border: none;
+  color: white;
+  font-weight: 600;
+  box-shadow: 0 4px 20px rgba(168, 85, 247, 0.35);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.sl-link-button[data-variant='primary']:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 30px rgba(168, 85, 247, 0.5);
+  filter: brightness(1.1);
+}
+
+/* Heading rules */
+.sl-markdown-content h2 {
+  border-bottom: 1px solid var(--sl-color-gray-5);
+  padding-bottom: 0.3em;
+  margin-top: 3rem;
+}
+
+/* h3 must read as clearly subordinate to h2 — Starlight's default
+   makes them almost the same size, which kills the visual hierarchy
+   inside <Steps> blocks. */
+.sl-markdown-content h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: var(--oculix-cyan-bright);
+  margin-top: 1.75rem;
+  margin-bottom: 0.5rem;
+}
+
+:root[data-theme='light'] .sl-markdown-content h3 {
+  color: #0e7490;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   A bis. Code window mockup in hero zone
+   ───────────────────────────────────────────────────────────── */
+
+.oculix-code-window {
+  background: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+  border: 1px solid rgba(168, 85, 247, 0.3);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 20px 60px rgba(168, 85, 247, 0.15),
+              0 0 0 1px rgba(34, 211, 238, 0.05);
+  margin: 2rem 0;
+  font-family: var(--sl-font-mono, 'JetBrains Mono', monospace);
+}
+
+.oculix-code-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+  background: rgba(0, 0, 0, 0.3);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.oculix-code-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.oculix-code-dot.r { background: #ef4444; }
+.oculix-code-dot.y { background: #eab308; }
+.oculix-code-dot.g { background: #22c55e; }
+
+.oculix-code-title {
+  margin-left: 0.5rem;
+  font-size: 0.85rem;
+  color: #cbd5e1;
+  font-family: var(--sl-font, system-ui);
+}
+
+.oculix-code-window .expressive-code,
+.oculix-code-window pre.astro-code,
+.oculix-code-window pre[class*='language-'] {
+  margin: 0 !important;
+  border-radius: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.oculix-code-window .expressive-code .frame {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.oculix-code-window .expressive-code pre,
+.oculix-code-window pre.astro-code {
+  padding: 1rem 1.25rem !important;
+  font-size: 0.9rem;
+  line-height: 1.7;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Stats grid
+   ───────────────────────────────────────────────────────────── */
+
+.oculix-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 1rem;
+  margin: 2.5rem 0;
+}
+
+.oculix-stat {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.08), rgba(34, 211, 238, 0.05));
+  border: 1px solid rgba(168, 85, 247, 0.25);
+  border-radius: 12px;
+  padding: 1.5rem 1.25rem;
+  text-align: center;
+  transition: transform 0.2s ease, border-color 0.2s ease;
+}
+
+.oculix-stat:hover {
+  transform: translateY(-3px);
+  border-color: rgba(34, 211, 238, 0.5);
+}
+
+.oculix-stat-value {
+  display: block;
+  font-size: 2.25rem;
+  font-weight: 800;
+  background: linear-gradient(135deg, var(--oculix-purple-bright), var(--oculix-cyan-bright));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  line-height: 1.1;
+}
+
+.oculix-stat-label {
+  display: block;
+  font-size: 0.85rem;
+  color: var(--sl-color-gray-2);
+  margin-top: 0.4rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   C. Comparison table
+   ───────────────────────────────────────────────────────────── */
+
+.oculix-compare {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 2rem 0;
+  font-size: 0.95rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.oculix-compare th,
+.oculix-compare td {
+  padding: 0.85rem 1rem;
+  text-align: center;
+  border-bottom: 1px solid var(--sl-color-gray-5);
+}
+
+.oculix-compare th:first-child,
+.oculix-compare td:first-child {
+  text-align: left;
+  font-weight: 500;
+}
+
+.oculix-compare thead th {
+  background: linear-gradient(180deg, rgba(168, 85, 247, 0.15), rgba(168, 85, 247, 0.05));
+  font-weight: 700;
+  color: var(--sl-color-white);
+}
+
+.oculix-compare thead th.oculix-col {
+  background: linear-gradient(180deg, rgba(168, 85, 247, 0.35), rgba(34, 211, 238, 0.2));
+  color: white;
+}
+
+.oculix-compare tbody tr:last-child td { border-bottom: none; }
+.oculix-compare tbody tr:hover { background: rgba(168, 85, 247, 0.04); }
+
+.oculix-yes { color: #22d3ee; font-weight: 700; }
+.oculix-no  { color: #64748b; }
+.oculix-meh { color: #eab308; }
+
+/* ─────────────────────────────────────────────────────────────
+   B. Adopters grid
+   ───────────────────────────────────────────────────────────── */
+
+.oculix-adopters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 0.5rem;
+  margin: 2rem 0 1rem;
+  padding: 1.5rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.3), transparent);
+}
+
+.oculix-adopter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.85rem 0.5rem;
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--sl-color-gray-3);
+  border-radius: 8px;
+  text-align: center;
+  transition: color 0.2s ease, background 0.2s ease;
+  cursor: default;
+}
+
+.oculix-adopter:hover {
+  color: var(--oculix-cyan-bright);
+  background: rgba(34, 211, 238, 0.06);
+}
+
+.oculix-adopter-disclaimer {
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-4);
+  font-style: italic;
+  margin-top: 0.5rem;
+  text-align: center;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   E. Footer
+   ───────────────────────────────────────────────────────────── */
+
+.oculix-footer {
+  margin-top: 4rem;
+  padding: 3rem 1.5rem 2rem;
+  border-top: 1px solid var(--sl-color-gray-5);
+  background: linear-gradient(180deg, transparent, rgba(168, 85, 247, 0.04));
+}
+
+.oculix-footer-grid {
+  max-width: 1100px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 1.4fr repeat(4, 1fr);
+  gap: 2rem;
+}
+
+@media (max-width: 800px) {
+  .oculix-footer-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.oculix-footer-brand img {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+}
+
+.oculix-footer-brand-name {
+  font-weight: 800;
+  font-size: 1.2rem;
+  margin-top: 0.5rem;
+  background: linear-gradient(135deg, var(--oculix-purple-bright), var(--oculix-cyan-bright));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.oculix-footer-tagline {
+  font-size: 0.85rem;
+  color: var(--sl-color-gray-3);
+  margin-top: 0.5rem;
+  max-width: 220px;
+}
+
+.oculix-footer-col h4 {
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--sl-color-gray-2);
+  margin: 0 0 0.85rem;
+}
+
+.oculix-footer-col ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.oculix-footer-col a {
+  color: var(--sl-color-gray-3);
+  text-decoration: none;
+  font-size: 0.9rem;
+  transition: color 0.15s ease;
+}
+
+.oculix-footer-col a:hover {
+  color: var(--oculix-cyan-bright);
+}
+
+.oculix-footer-bottom {
+  max-width: 1100px;
+  margin: 2.5rem auto 0;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--sl-color-gray-5);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-4);
+}
+
+.oculix-footer-badges {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.oculix-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  color: var(--sl-color-gray-2);
+  text-decoration: none;
+  transition: border-color 0.2s ease, color 0.2s ease;
+}
+
+.oculix-badge:hover {
+  border-color: var(--oculix-purple);
+  color: var(--oculix-purple-bright);
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Header CTA button — "Work with us" before the social icons
+   ───────────────────────────────────────────────────────────── */
+
+.oculix-cta-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.9rem;
+  margin-right: 0.75rem;
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--oculix-cyan) 0%, var(--oculix-purple) 100%);
+  color: var(--oculix-navy-deep);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-decoration: none;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+  box-shadow: 0 1px 4px rgba(34, 211, 238, 0.25);
+}
+
+.oculix-cta-button:hover,
+.oculix-cta-button:focus-visible {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(34, 211, 238, 0.35);
+  filter: brightness(1.08);
+  color: var(--oculix-navy-deep);
+  text-decoration: none;
+}
+
+.oculix-cta-button:active {
+  transform: translateY(0);
+  box-shadow: 0 1px 4px rgba(34, 211, 238, 0.25);
+}
+
+/* Secondary header link — a doc pointer, deliberately quieter than the
+   gradient CTA so it never competes with "Work with us". */
+.oculix-nav-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.85rem;
+  margin-right: 0.5rem;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--oculix-cyan);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-decoration: none;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  border: 1px solid color-mix(in srgb, var(--oculix-cyan) 45%, transparent);
+  transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.oculix-nav-button:hover,
+.oculix-nav-button:focus-visible {
+  transform: translateY(-1px);
+  background: color-mix(in srgb, var(--oculix-cyan) 12%, transparent);
+  border-color: var(--oculix-cyan);
+  color: var(--oculix-cyan);
+  text-decoration: none;
+}
+
+/* Hide on small screens — the sidebar entry covers it there */
+@media (max-width: 50rem) {
+  .oculix-cta-button,
+  .oculix-nav-button {
+    display: none;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Blog & docs content width safety
+   Prevent CardGrid + tables from overflowing into the right TOC
+   ───────────────────────────────────────────────────────────── */
+
+.sl-markdown-content {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+
+.sl-markdown-content > * {
+  max-width: 100%;
+}
+
+/* Starlight CardGrid override: responsive grid that respects column width */
+.sl-markdown-content .sl-flex,
+.sl-markdown-content starlight-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 1rem;
+  max-width: 100%;
+}
+
+.sl-markdown-content .sl-flex > *,
+.sl-markdown-content starlight-card-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Tables: prevent horizontal blowout, allow scroll if needed */
+.sl-markdown-content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  width: max-content;
+  min-width: min(100%, 600px);
+}
+
+/* Code blocks inside tables and cards: never bust the parent */
+.sl-markdown-content pre,
+.sl-markdown-content code {
+  max-width: 100%;
+  overflow-x: auto;
+  word-break: normal;
+  white-space: pre;
+}
+
+
+/* Content width override - decongestion for the blueprint */
+:root {
+  --sl-content-width: 60rem;
+  --sl-sidebar-width: 15rem;
+}
+
+
+/* ─────────────────────────────────────────────────────────────
+   Page H1 gradient - same treatment as the hero, applied to
+   every content-page title (managers, concept pages, reference).
+   ───────────────────────────────────────────────────────────── */
+
+main h1,
+.sl-markdown-content > h1,
+article h1:first-of-type {
+  background: linear-gradient(135deg, var(--oculix-purple-bright) 0%, var(--oculix-cyan-bright) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+:root[data-theme='light'] main h1,
+:root[data-theme='light'] .sl-markdown-content > h1,
+:root[data-theme='light'] article h1:first-of-type {
+  background: linear-gradient(135deg, #7c3aed 0%, #0891b2 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Page H2 emerald - the gecko-green accent for section headings.
+   Distinct from H1 purple->cyan gradient, keeps the three
+   signature colours of the project in play (purple, cyan, gecko).
+   ───────────────────────────────────────────────────────────── */
+
+:root {
+  --oculix-gecko: #34d399;
+  --oculix-gecko-bright: #6ee7b7;
+  --oculix-gecko-deep: #059669;
+}
+
+main h2,
+.sl-markdown-content > h2,
+article h2 {
+  color: var(--oculix-gecko-bright);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  border-left: 3px solid var(--oculix-gecko);
+  padding-left: 0.75rem;
+  margin-top: 2.5rem;
+}
+
+:root[data-theme='light'] main h2,
+:root[data-theme='light'] .sl-markdown-content > h2,
+:root[data-theme='light'] article h2 {
+  color: var(--oculix-gecko-deep);
+  border-left-color: var(--oculix-gecko-deep);
 }

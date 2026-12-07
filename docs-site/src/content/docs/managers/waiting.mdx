@@ -1,0 +1,611 @@
+---
+title: WaitManager
+description: Wait for images, assert presence, wait for disappearance, and detect a stable screen.
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid, FileTree, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+`WaitManager` owns every form of *"don't act until the pixels say you can"* — waits, presence assertions, disappearance polling, and the heavyweight screen-stable detector. In a real suite, this is the busiest Manager.
+
+**The seventeen methods at a glance:**
+
+- `waitForElement(imagePath, timeout)` — wait up to `timeout` seconds for a sprite.
+- `waitForElement(imagePath, timeout, silentMode)` — same, with quiet failure for probes.
+- `waitForElement(imagePath, timeout, similarity)` — same, with an explicit threshold.
+- `waitForElementWithSimilarity(imagePath, timeoutSeconds)` — default-similarity wait, dedicated logger label.
+- `waitForElementWithSimilarity(imagePath, timeoutSeconds, similarity)` — alias for the three-arg `waitForElement`.
+- `waitForAllImages(imageNames, timeout, requireAll)` — race multiple sprites in one pass.
+- `waitUntilElementVisibleAndClick(imagePath, timeoutSeconds, similarity)` — wait then click in one call.
+- `waitForImageToDisappear(imagePath, timeout, similarity, region)` — poll a region until the sprite vanishes.
+- `waitForImageToDisappear(imagePath, timeout, similarity)` — same, full screen.
+- `waitForScreenStable(stableTimeMs, maxWaitMs)` — wait until consecutive screenshots match.
+- `verifyImagePresence(expectedImagePath, similarity)` — five-second presence probe.
+- `verifyImageNotPresent(imagePath)` — two-second absence probe.
+- `assertElementPresent(imagePath, timeout, errorMessage)` — log-and-flag assertion at `0.90`.
+- `assertElementPresentWithSimilarity(imagePath, timeout, errorMessage, similarity)` — assertion with custom threshold.
+- `assertElementPresent(pattern, timeout, errorMessage)` — `Pattern`-typed assertion overload.
+- `validateFinalVisualState(scenarioName, stepName)` — load the reference sprite and assert.
+
+**What this Manager does NOT own:**
+
+- Dispatching the click after the wait — that's [`ClickManager`](/managers/clicking/), except for the convenience `waitUntilElementVisibleAndClick`.
+- Waiting for OCR text to appear — see `OCRManager.waitForText`.
+- Taking the failure screenshot itself — see [`ScreenOperationsManager`](/managers/screen-operations/).
+
+**When to reach for it:** any time the application needs a moment — a network round-trip, an animation, a modal — before the next click is safe.
+
+## How it works under the hood
+
+Every wait method funnels into one of three OculiX primitives. Pick the right method and the rest is mechanical.
+
+<Steps>
+
+1. ### Resolve the active region
+   Most methods call `screenHolder.get()` — the `ThreadLocal<Region>` set by `ScreenOperationsConfig`. A few (`waitForScreenStable`, `verifyImageNotPresent`) call the private `activeRegion()` helper, which falls back to `App.focusedWindow()` outside VNC mode. `waitForAllImages` ignores both and uses a fresh `new Screen()`.
+
+2. ### Build the pattern
+   The path is wrapped in an OculiX `Pattern`. Methods with a `similarity` argument call `.similar(similarity)`; methods without one inherit OculiX's engine default (configurable via `Settings.MinSimilarity`).
+
+3. ### Delegate to the OculiX primitive
+   `Region.wait(Pattern, timeout)` for presence waits. `Region.waitVanish(Pattern, timeout)` for disappearance. `Region.waitAnyList(timeout, List)` for multi-sprite races. `Region.exists(Pattern, 0)` for the screen-stable polling loop.
+
+</Steps>
+
+Two cross-cutting behaviours to know:
+
+- **`executeWithSilencedLogs`** — the three `waitForElement`/`waitForElementWithSimilarity` paths route through a helper that redirects `System.out` to `/dev/null` during the OculiX call. OculiX's engine prints retry chatter every second; this Manager suppresses it so your test log stays readable.
+- **Timeout units vary.** Most methods take **seconds** (`int timeout`, `int timeoutSeconds`). `waitForAllImages` takes `double` seconds. `waitForScreenStable` is the one outlier: both its arguments are **milliseconds**. Read each contract below.
+
+## Method reference
+
+### `waitForElement(String imagePath, int timeout)`
+
+The default wait. Blocks up to `timeout` seconds for `imagePath` to appear on the active region, highlights the match for `highlightDelay` ms, then returns `true`. Use this before any click that depends on a page transition completing.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite. Resolved the same way as `ClickManager` paths (relative to the project image base, or absolute).
+- `timeout` — maximum wait in **seconds**.
+
+**Returns** `boolean` — `true` if the sprite appeared within `timeout`, `false` if the wait timed out.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void waitForDashboard() {
+    waitManager.waitForElement("dashboard_logo.png", 10);
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="OculiX's stdout chatter is silenced">
+  This method wraps the OculiX call in `executeWithSilencedLogs`. The engine's own progress prints to `System.out` are discarded so your test log shows only the Manager's `Element found` / `Element not found after Ns` lines.
+</Aside>
+
+### `waitForElement(String imagePath, int timeout, boolean silentMode)`
+
+A presence probe with optional silence. When `silentMode` is `true`, a miss returns `false` without logging an error — useful for *"is the cookie banner there?"* probes that you do not want polluting your failure log.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeout` — maximum wait in **seconds**.
+- `silentMode` — `true` to suppress both the rethrow and the `Element not found` error log on miss.
+
+**Returns** `boolean` — `true` if found within `timeout`, `false` on miss. With `silentMode = true`, the miss leaves no trace in the logs.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+void dismissCookieBannerIfShown() {
+    // Silent probe — the banner is optional and we do not want
+    // a noisy "Element not found" line on every clean run.
+    if (waitManager.waitForElement("cookie_dismiss.png", 2, true)) {
+        clickManager.clickOn("cookie_dismiss.png");
+    }
+}
+```
+
+</CodeWindow>
+
+Differs from `waitForElement(String, int)` by accepting a `silentMode` flag. Reach for this overload whenever a "missing" element is a legitimate state, not a failure.
+
+### `waitForElement(String imagePath, int timeout, double similarity)`
+
+Same wait, with an explicit similarity threshold. Builds the `Pattern` with `.similar(similarity)` and bypasses the silenced-logs wrapper. Logs `Image not found` at `INFO` level on miss — quieter than the no-similarity overload.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeout` — maximum wait in **seconds**.
+- `similarity` — match threshold in `[0.0, 1.0]`. Practical range: `0.70` forgiving, `0.90` strict, `0.95` paranoid. Default elsewhere in the framework is `0.99`.
+
+**Returns** `boolean` — `true` if found, `false` on `FindFailed`.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void waitForConfirmButton() {
+    // Confirm button has subtle gradient drift between themes.
+    waitManager.waitForElement("confirm_button.png", 10, 0.85);
+}
+```
+
+</CodeWindow>
+
+Differs from `waitForElement(String, int)` by exposing the similarity threshold and by **logging at `INFO`** instead of `ERROR` on miss. Use this when a miss is expected as part of branching logic.
+
+### `waitForElementWithSimilarity(String imagePath, int timeoutSeconds)`
+
+Same behaviour as `waitForElement(String, int)` — wait at the engine's default similarity, route through the silenced-logs wrapper. Exists as a named alias so `assertElementPresent` and `validateFinalVisualState` can dispatch through a single bottleneck.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeoutSeconds` — maximum wait in **seconds**.
+
+**Returns** `boolean` — `true` if found within the timeout, `false` otherwise.
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void waitForAccountsTable() {
+    waitManager.waitForElementWithSimilarity("checking_account_row.png", 8);
+}
+```
+
+</CodeWindow>
+
+Differs from `waitForElement(String, int)` only by name. Prefer the canonical `waitForElement` in test code; reserve this overload for internal Manager wiring.
+
+### `waitForElementWithSimilarity(String imagePath, int timeoutSeconds, double similarity)`
+
+Direct delegation to `waitForElement(imagePath, timeoutSeconds, similarity)`. Provided so the entire similarity-aware wait family lives under one method name.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeoutSeconds` — maximum wait in **seconds**.
+- `similarity` — match threshold in `[0.0, 1.0]`.
+
+**Returns** `boolean` — same contract as `waitForElement(String, int, double)`.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void waitForStatementHeader() {
+    waitManager.waitForElementWithSimilarity("balance_label.png", 6, 0.92);
+}
+```
+
+</CodeWindow>
+
+### `waitForAllImages(List<String> imageNames, double timeout, boolean requireAll)`
+
+Race a list of sprites against a single timeout. Uses OculiX's `waitAnyList`, which returns the matches that appeared. With `requireAll = true`, the method asserts that **every** sprite was found; with `requireAll = false`, finding **any** sprite is enough.
+
+**Parameters**
+
+- `imageNames` — list of PNG paths. Resolved the same way as a single `imagePath`.
+- `timeout` — maximum wait in **seconds** (`double` — fractional seconds allowed).
+- `requireAll` — `true` for all-or-nothing semantics, `false` for "at least one".
+
+**Returns** `boolean` — see `requireAll`. `false` on empty matches, on partial matches when `requireAll = true`, or on internal exception.
+
+<CodeWindow title="DashboardPage.java">
+
+```java
+void waitForFullyLoadedDashboard() {
+    waitManager.waitForAllImages(
+        List.of("dashboard_logo.png",
+                "accounts_link.png",
+                "transfer_link.png",
+                "statement_link.png"),
+        15.0,
+        true);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Targets `new Screen()`, not the active region">
+  This method ignores the `ThreadLocal<Region>` and probes the full primary `Screen`. In multi-monitor or VNC setups, narrow the search yourself by snapping the sprites to where they belong, or fall back to a loop of single `waitForElement` calls inside your sub-region.
+</Aside>
+
+### `waitUntilElementVisibleAndClick(String imagePath, int timeoutSeconds, double similarity)`
+
+The most common shape in any real test: wait for the sprite, then click it. Dispatches to `waitForElement` first; on success, delegates to `clickManager.clickOn`. Combines two log lines into a single intent.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeoutSeconds` — maximum wait in **seconds**.
+- `similarity` — logged for diagnostic purposes but **not** actually applied to the wait. The internal call is `waitForElement(imagePath, timeoutSeconds)`, which uses the engine default.
+
+**Returns** `boolean` — `true` if the wait succeeded **and** the click dispatched. `false` on wait timeout or click failure.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void openTransferTab() {
+    // One call: wait for the link, then click it.
+    waitManager.waitUntilElementVisibleAndClick("transfer_link.png", 8, 0.90);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="`similarity` is logged, not enforced">
+  This method accepts `similarity` and prints it, but the underlying `waitForElement(imagePath, timeoutSeconds)` call uses the engine default. If you genuinely need a custom threshold, call `waitForElement(imagePath, timeout, similarity)` first and `clickManager.clickOn` separately.
+</Aside>
+
+### `waitForImageToDisappear(String imagePath, int timeout, double similarity, Region region)`
+
+Wait for a sprite to **leave** the screen — the dual of `waitForElement`. Useful for spinners, loading overlays, transient toasts. Targets the supplied `region`, or falls back to a fresh `new Screen()` when `region` is `null`.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite for the thing that should vanish.
+- `timeout` — maximum wait in **seconds**.
+- `similarity` — match threshold for the *still-present* check, in `[0.0, 1.0]`. Lower values mean *"keep waiting even if the spinner looks slightly different"*.
+- `region` — the region to poll. `null` means full primary screen.
+
+**Returns** `boolean` — `true` if the sprite vanished within `timeout`, `false` if it was still detectable.
+
+**Throws** `RuntimeException` wrapping any non-`FindFailed` OculiX error.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void waitForSpinnerToClear(Region transferPanel) {
+    waitManager.waitForImageToDisappear(
+        "spinner.png", 20, 0.85, transferPanel);
+}
+```
+
+</CodeWindow>
+
+### `waitForImageToDisappear(String imagePath, int timeout, double similarity)`
+
+Convenience overload — calls the four-arg version with `region = null`, polling the full primary screen.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeout` — maximum wait in **seconds**.
+- `similarity` — match threshold in `[0.0, 1.0]`.
+
+**Returns** `boolean` — same contract as the four-arg overload.
+
+<CodeWindow title="DashboardPage.java">
+
+```java
+void waitForOverlayToClear() {
+    // The loading overlay is full-screen during cold start.
+    waitManager.waitForImageToDisappear("loading_overlay.png", 30, 0.85);
+}
+```
+
+</CodeWindow>
+
+### `waitForScreenStable(int stableTimeMs, int maxWaitMs)`
+
+Take a screenshot, wait 300 ms, take another, compare. Repeat until two consecutive captures match for `stableTimeMs` milliseconds in a row, or until `maxWaitMs` total elapses. The defining tool for animated UIs, lazy-loaded grids, and *"is the page actually done rendering?"* questions where no single sprite tells you the answer.
+
+**Parameters**
+
+- `stableTimeMs` — required quiet window in **milliseconds**. The screen must be unchanged for this long for the method to return `true`.
+- `maxWaitMs` — absolute ceiling in **milliseconds**. The method gives up after this.
+
+**Returns** `boolean` — `true` if `stableTimeMs` of stillness was observed within `maxWaitMs`. `false` on timeout or internal exception.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void waitForStatementToFullyRender() {
+    // Long statement = staggered row rendering. No single sprite is
+    // a reliable "done" signal — but two seconds of pixel-stillness is.
+    waitManager.waitForScreenStable(2000, 30000);
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Writes PNGs to the project directory">
+  Each comparison cycle writes a `stable_<timestamp>.png` next to your project root and deletes it on the next iteration. A crashed JVM mid-loop will leak one file — clean up on CI between runs.
+</Aside>
+
+### `verifyImagePresence(String expectedImagePath, double similarity)`
+
+Short, fixed five-second presence probe. Internally a `waitForElementWithSimilarity(expectedImagePath, 5, similarity)`. Use this for *"is this element on screen right now?"* checks where you do not want to think about a timeout.
+
+**Parameters**
+
+- `expectedImagePath` — path to a PNG sprite.
+- `similarity` — match threshold in `[0.0, 1.0]`.
+
+**Returns** `boolean` — `true` if found within five seconds, `false` otherwise.
+
+<CodeWindow title="DashboardPage.java">
+
+```java
+boolean isDashboardLoaded() {
+    return waitManager.verifyImagePresence("dashboard_logo.png", 0.90);
+}
+```
+
+</CodeWindow>
+
+### `verifyImageNotPresent(String imagePath)`
+
+Two-second absence probe. Builds a `Pattern` at `similarity = 0.97` and calls `waitVanish`. Catches all exceptions and reports them as a *failed verification* — i.e. returns `false` if anything goes wrong, including the image still being there.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite that **should not** be on screen.
+
+**Returns** `boolean` — `true` if the image was absent (or vanished within two seconds), `false` if it was still detectable or an error occurred.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void assertNoErrorBanner() {
+    if (!waitManager.verifyImageNotPresent("error_banner.png")) {
+        throw new AssertionError("Error banner is still on screen");
+    }
+}
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Hard-coded thresholds">
+  The similarity (`0.97`) and the timeout (`2 s`) are baked in. If your error banner has theme-dependent rendering, capture a tighter sprite — you cannot loosen this one from the call site.
+</Aside>
+
+### `assertElementPresent(String imagePath, int timeout, String errorMessage)`
+
+A presence assertion that **logs** the failure but does not throw. Dispatches to `waitForElementWithSimilarity(imagePath, timeout, 0.90)`; on miss, logs `errorMessage` at `ERROR` and returns `false`. The default assertion shape in this Manager.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeout` — maximum wait in **seconds**.
+- `errorMessage` — message logged at `ERROR` level on miss. Free text — typically a sentence describing what was expected.
+
+**Returns** `boolean` — `true` on success, `false` on miss (after logging `errorMessage`).
+
+<CodeWindow title="TransferPage.java">
+
+```java
+void assertTransferSucceeded() {
+    waitManager.assertElementPresent(
+        "success_message.png",
+        10,
+        "Transfer success message did not appear after Confirm");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Does not throw — wrap if you need a hard fail">
+  This method returns `false` on miss. Your test framework will only consider the step failed if you check the return value or wrap the call in a thrown assertion. The default `0.90` threshold is reasonable for buttons, generous for text.
+</Aside>
+
+### `assertElementPresentWithSimilarity(String imagePath, int timeout, String errorMessage, double similarity)`
+
+Same assertion shape as `assertElementPresent`, with the similarity threshold made explicit. Use when `0.90` is wrong for the sprite — too forgiving for theme-sensitive icons, too strict for slightly aliased text.
+
+**Parameters**
+
+- `imagePath` — path to a PNG sprite.
+- `timeout` — maximum wait in **seconds**.
+- `errorMessage` — message logged on miss.
+- `similarity` — match threshold in `[0.0, 1.0]`.
+
+**Returns** `boolean` — `true` on success, `false` on miss.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+void assertBalanceLabelVisible() {
+    waitManager.assertElementPresentWithSimilarity(
+        "balance_label.png",
+        5,
+        "Balance label missing from statement header",
+        0.97);
+}
+```
+
+</CodeWindow>
+
+### `assertElementPresent(Pattern pattern, int timeout, String errorMessage)`
+
+Pattern-typed overload of `assertElementPresent`. Bypasses path-to-`Pattern` construction and calls `Region.exists(pattern, timeout)` directly. Useful when you already built a `Pattern` (e.g. with `.targetOffset(...)` or `.mask(...)`) and want to assert on the same instance.
+
+**Parameters**
+
+- `pattern` — an OculiX `Pattern`, built however you like (similarity, target offset, mask).
+- `timeout` — maximum wait in **seconds**.
+- `errorMessage` — message logged on miss.
+
+**Returns** `boolean` — `true` if `exists` returned a non-null match, `false` otherwise (or on internal exception, which is logged at `WARN`).
+
+<CodeWindow title="AccountsPage.java">
+
+```java
+void assertCheckingRowVisibleAt(int offsetX) {
+    Pattern row = new Pattern("checking_account_row.png")
+        .similar(0.92)
+        .targetOffset(offsetX, 0);
+    waitManager.assertElementPresent(row, 5,
+        "Checking row not at expected offset " + offsetX);
+}
+```
+
+</CodeWindow>
+
+Differs from `assertElementPresent(String, ...)` by accepting a pre-built `Pattern`. Reach for it when you need OculiX features that the string-based overloads do not expose (target offsets, masks, custom similarity per call).
+
+### `validateFinalVisualState(String scenarioName, String stepName)`
+
+The end-of-step visual check. Constructs a reference image path from `scenarioName` and `stepName`, waits up to thirty seconds for it at `similarity = 0.99`, and **throws** an `AssertionError` (with the failure-screenshot path embedded) if the reference is not found. Hard fail.
+
+**Parameters**
+
+- `scenarioName` — the scenario or test name. Spaces are converted to underscores when building the reference path.
+- `stepName` — the step name. Same space-to-underscore convention.
+
+**Returns** `void` — Nothing on success.
+
+**Throws** `AssertionError` — when the reference sprite is not found within 30 seconds. The error message names the scenario, the step, and the expected failure-screenshot path under `FailureScreenshots/`.
+
+<CodeWindow title="TransferTest.java">
+
+```java
+void afterConfirmTransfer() {
+    // Reference: Pattern/ScenarioElements/Transfer_funds_After_confirm.png
+    waitManager.validateFinalVisualState("Transfer funds", "After confirm");
+}
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Strict similarity and hard fail">
+  The internal threshold is `0.99` — anti-aliasing drift, theme changes, or a one-pixel layout shift will all trip this assertion. Use it as the final gate of a recorded scenario, not as a routine check.
+</Aside>
+
+## Killer features
+
+### `waitForScreenStable` — wait for stillness, not for a sprite
+
+Every real test has a moment where no single sprite is a reliable *"done"* signal: a list of transactions is rendering row by row, a chart is animating, a modal is fading in. You cannot wait for a button — there isn't one. You cannot wait for a row — you don't know how many. What you can do is wait for the pixels themselves to stop moving.
+
+<CodeWindow title="StatementPage.java">
+
+```java
+class StatementPage extends ScreenOperationsConfig {
+
+    void waitForStatementToFullyRender() {
+        clickManager.clickOn("statement_link.png");
+
+        // The statement page renders top-down, row by row, over ~5 seconds.
+        // No single sprite says "I am the last row". But 2 seconds of
+        // pixel-stillness inside a 30-second budget says "we are done".
+        if (!waitManager.waitForScreenStable(2000, 30000)) {
+            throw new AssertionError("Statement never finished rendering");
+        }
+
+        // Safe to assert on individual rows now.
+        waitManager.assertElementPresent("checking_account_row.png", 2,
+            "Checking row missing from rendered statement");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Animated UIs and lazy-loaded grids defeat sprite-based waits. You either guess at a sleep, or you sleep too long. Stability detection sleeps **exactly** long enough — it returns the moment the rendering stops.
+
+**Which OculiX primitive makes it possible.** `Region.exists(Pattern, 0)` with `similarity = 0.99` against a saved screenshot of the region — OculiX's own template matcher used as a same-as-previous-frame oracle. The Manager wraps the screenshot, save, compare, delete cycle into a single bounded loop.
+
+### `waitForAllImages` — race many sprites, decide on the result
+
+Login completion is *one of* the dashboard logo, the cookie banner, or the *"session expired"* dialog. Don't wait for one after the other — wait for all of them simultaneously and let the result tell you which branch you're in.
+
+<CodeWindow title="LoginPage.java">
+
+```java
+class LoginPage extends ScreenOperationsConfig {
+
+    void waitForPostLoginState() {
+        List<String> outcomes = List.of(
+            "dashboard_logo.png",       // happy path
+            "cookie_dismiss.png",       // banner appeared first
+            "error_banner.png");        // login failed
+
+        // requireAll = false: as soon as any of the three shows up, we know.
+        boolean anyAppeared = waitManager.waitForAllImages(outcomes, 10.0, false);
+        if (!anyAppeared) {
+            throw new AssertionError("Login produced no recognised outcome");
+        }
+        // Now branch on which sprite is actually there.
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** Serial waits multiply timeouts. Three 10-second `waitForElement` calls in a row spend 30 seconds worst-case for an outcome that, when the first sprite is there, is decided in 100 ms. Racing them is both faster and more honest about the application's actual state.
+
+**Which OculiX primitive makes it possible.** `Region.waitAnyList(timeout, List<Object>)` — OculiX's built-in multi-pattern race. The Manager packages the list construction, the `requireAll` interpretation, and the logging into one call.
+
+### `waitUntilElementVisibleAndClick` — the wait+click combo
+
+The single most repeated three-liner in any real test: wait for the button, click the button, log it. One method, two side effects, three log lines collapsed into one intent.
+
+<CodeWindow title="TransferPage.java">
+
+```java
+class TransferPage extends ScreenOperationsConfig {
+
+    void runTransferFlow() {
+        // Each navigation is a wait+click — the link only appears after
+        // the previous page settles. The combo reads like the user story.
+        waitManager.waitUntilElementVisibleAndClick("accounts_link.png", 8, 0.90);
+        waitManager.waitUntilElementVisibleAndClick("transfer_link.png", 8, 0.90);
+        waitManager.waitUntilElementVisibleAndClick("confirm_button.png", 8, 0.90);
+        waitManager.assertElementPresent("success_message.png", 10,
+            "Transfer flow did not reach the success message");
+    }
+}
+```
+
+</CodeWindow>
+
+**Why it exists.** In a long test, the *wait + click* pair fires every two or three lines. Hand-rolling it bloats the page object and invites copy-paste drift — one method forgets the wait, another wraps the click in a swallowed try/catch. The combo enforces the order and gives you one place to log it.
+
+**Which OculiX primitive makes it possible.** No new OculiX primitive — the Manager simply chains `waitForElement` and `ClickManager.clickOn` with a short-circuit: if the wait returns `false`, the click is skipped and the method returns `false` cleanly, with no orphan click attempt in the log.
+
+## Pitfalls
+
+<Aside type="caution" title="Timeout units are not uniform across the Manager">
+  Most methods take **seconds** as an `int`. `waitForAllImages` takes **seconds** as a `double`. `waitForScreenStable` takes **milliseconds** for both arguments. Mixing them up — passing `30` to `waitForScreenStable` and getting a 30-millisecond ceiling — is the most common bug in this Manager. Read the contract before you copy a call site.
+</Aside>
+
+<Aside type="caution" title="`waitUntilElementVisibleAndClick` ignores its `similarity` argument">
+  The method logs the value and accepts it on the signature, but the internal `waitForElement(imagePath, timeoutSeconds)` call uses the engine default. If similarity matters, call `waitForElement(imagePath, timeout, similarity)` directly and then `clickManager.clickOn` separately.
+</Aside>
+
+<Aside type="caution" title="Assertions log but do not throw — except `validateFinalVisualState`">
+  `assertElementPresent` and its overloads return `false` on miss. Only `validateFinalVisualState` throws an `AssertionError`. If your test runner treats a `false` return as a pass, your assertions are silent — wrap them in an `Assertions.assertTrue(...)` or throw yourself.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="ClickManager"
+    description="The Manager that fires the click after WaitManager has cleared the way."
+    href="/managers/clicking/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade that exposes every WaitManager method without holding a separate reference."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="How WaitManager reads its target Region from ScreenOperationsConfig's ThreadLocal."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Overview"
+    description="What the framework is, and why WaitManager is the busiest of the seven."
+    href="/overview/"
+  />
+</CardGrid>

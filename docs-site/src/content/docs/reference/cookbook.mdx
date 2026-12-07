@@ -1,0 +1,403 @@
+---
+title: Cookbook
+description: Standalone recipes for the common test flows — each one copyable on its own without needing the rest of the page.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+Every recipe below is **self-contained**. Copy the snippet, paste it into your project, replace the sprite paths with yours. No recipe depends on a class defined in an earlier recipe. All calls go through the `ScreenOperationsManager` façade (`sm.clickOn`, `sm.typeText`, `sm.waitForElement`, …) rather than the underlying sub-Managers.
+
+## 1. Setup — instantiate the façade
+
+The one line every test needs before doing anything else.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import com.oculix.framework.managers.ScreenOperationsManager;
+
+ScreenOperationsManager sm = new ScreenOperationsManager();
+// Now every call on sm targets the primary screen.
+```
+
+</CodeWindow>
+
+For a VNC target, use the dedicated constructor:
+
+<CodeWindow title="AnyTest.java">
+
+```java
+ScreenOperationsManager sm = new ScreenOperationsManager(
+    "vnc-host.internal", 5901, /*connTimeoutS=*/10, /*timeoutS=*/300);
+```
+
+</CodeWindow>
+
+## 2. Click a button, type into a field, wait for the next screen
+
+The three-line shape of every basic UI action.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+sm.clickOn("username_field.png");
+sm.typeText("alice");
+sm.clickOn("password_field.png");
+sm.typeTextWithEnter("s3cret");
+boolean dashboardVisible = sm.waitForElement("dashboard_logo.png", 10);
+```
+
+</CodeWindow>
+
+## 3. Login with race against three possible outcomes
+
+Once submitted, the app can land on the dashboard, show a cookie banner, or fail with an error banner. Race all three.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import java.util.List;
+
+sm.clickOn("username_field.png");
+sm.typeText("alice");
+sm.clickOn("password_field.png");
+sm.typeTextWithEnter("s3cret");
+
+List<String> outcomes = List.of(
+    "dashboard_logo.png",
+    "cookie_dismiss.png",
+    "error_banner.png");
+
+boolean any = sm.waitForAllImages(outcomes, 10.0, /*requireAll=*/false);
+if (any && sm.waitForElement("cookie_dismiss.png", 1, /*silentMode=*/true)) {
+    sm.clickOn("cookie_dismiss.png");
+}
+```
+
+</CodeWindow>
+
+## 4. Silent probe for an optional element
+
+Some elements only appear intermittently (cookie banner, session-refresh dialog, first-run onboarding). Probe silently — no `ERROR` line if it is absent.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+if (sm.waitForElement("cookie_dismiss.png", 2, /*silentMode=*/true)) {
+    sm.clickOn("cookie_dismiss.png");
+}
+```
+
+</CodeWindow>
+
+## 5. Click a table cell by row content and column header
+
+OCR reads the visible table, finds the intersection of the row identifier and the column header, clicks there. Survives layout shifts, resolution changes, dynamic column reordering.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+boolean clicked = sm.clickOnInputByRowAndColumn(
+    /*uniqueColumn=*/"Article",
+    /*rowIdentifierText=*/"Widget-42",
+    /*columnHeaderText=*/"Quantity");
+sm.typeText("5");
+```
+
+</CodeWindow>
+
+## 6. Scroll a region until an OCR-detected string appears
+
+For runtime-generated values (references, invoice numbers, dynamic labels) that no sprite can match.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+boolean found = sm.performScrollAndFindText(
+    /*referenceImagePath=*/"table_header.png",
+    /*targetText=*/"REF-2026-4242",
+    /*scrollDistance=*/150,
+    /*maxAttempts=*/40);
+```
+
+</CodeWindow>
+
+## 7. Wait for a spinner to disappear
+
+The dual of `waitForElement` — waits for something to leave the screen.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+sm.waitForImageToDisappear("spinner.png", 30, 0.85);
+```
+
+</CodeWindow>
+
+## 8. Wait until the screen is visually stable, then capture
+
+Animated UIs and lazy-loaded grids defeat sprite-based waits. Wait for two consecutive screenshots to match, then snapshot.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+sm.waitForScreenStable(2000, 30000);
+sm.captureRegion(null, "reports/statement/");
+```
+
+</CodeWindow>
+
+## 9. Capture with a red highlight rectangle
+
+Shows the reviewer exactly where the matcher looked. Useful in bug tickets.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import org.sikuli.script.Region;
+
+Region searchZone = sm.findRegionBelow("statement_header.png", 400);
+sm.captureWithHighlight(searchZone, "reports/highlight/");
+```
+
+</CodeWindow>
+
+## 10. Capture with an annotation banner
+
+Bakes a step label directly into the image. Vintage Polaroid style, useful in a report.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+sm.captureWithAnnotation(null, "Step 3: Confirm transfer", "reports/steps/");
+```
+
+</CodeWindow>
+
+## 11. Streaming GIF recording of a test flow
+
+Bounded-RAM, records for hours if needed. Playback speedup at `THAMES_MODE` (4×) by default — a 60-second test plays back in 15.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import com.oculix.framework.managers.CaptureManager.TestRecorder;
+
+TestRecorder rec = sm.startRecording(null, "reports/flow.gif");
+
+// ... your test scenario runs here ...
+
+String gifPath = rec.stop();
+```
+
+</CodeWindow>
+
+<Aside type="caution" title="Always call stop()">
+  A recorder that is not `stop()`-ed leaves an unfinalised GIF. Wire it into your `@AfterEach` in a try/finally block.
+</Aside>
+
+## 12. Post-mortem screenshot plus stacktrace sidecar
+
+Called from any `catch (Throwable t)` — leaves a `.png` and a matching `.txt` with the class name, message, and full stacktrace.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+try {
+    // your test code
+    sm.clickOn("submit.png");
+    sm.waitForElement("dashboard.png", 10);
+} catch (Throwable t) {
+    sm.captureOnError(t, "reports/failures/");
+    throw t;
+}
+```
+
+</CodeWindow>
+
+## 13. Validate a label + value pair on the same row via OCR
+
+The framework generates numeric variants (comma/dot separators, cents/units) transparently, so `"129.90"` also matches `"129,90"` and `"12990"` on the screen.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+boolean totalMatches = sm.detectTextPairInActiveApp(
+    /*label=*/"TOTAL",
+    /*value=*/"129.90",
+    /*toleranceY=*/5.0);
+```
+
+</CodeWindow>
+
+## 14. Base64 capture inlined into an HTML report
+
+Skip file indirection. The returned string drops straight into `<img src="data:image/png;base64,...">`.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+String b64 = sm.captureToBase64(null);
+String fragment = "<img src=\"data:image/png;base64," + b64 + "\" />";
+```
+
+</CodeWindow>
+
+## 15. Countdown popup before a destructive operation
+
+Gives the human operator N seconds to Ctrl-C the run before something irreversible happens.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+sm.showCountdownPopup("Dropping DB in", 10);
+// ... proceed with the destructive step ...
+```
+
+</CodeWindow>
+
+## 16. Multi-monitor — target a specific screen
+
+The framework's constructor family accepts a primary screen or a VNC target, but not an arbitrary `Screen` index. Switch via the shared `screenHolder` from a class that extends `ScreenOperationsConfig`.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import com.oculix.framework.config.ScreenOperationsConfig;
+import org.sikuli.script.Region;
+import org.sikuli.script.Screen;
+
+class MyPageOnSecondaryMonitor extends ScreenOperationsConfig {
+    public void runOnMonitorTwo(ScreenOperationsManager sm) {
+        Region previous = screenHolder.get();
+        screenHolder.set(new Screen(1));  // 0 = primary, 1 = secondary
+        try {
+            sm.clickOn("login.png");
+            sm.typeText("alice");
+        } finally {
+            screenHolder.set(previous);
+        }
+    }
+}
+```
+
+</CodeWindow>
+
+## 17. Cross-device 2FA — Android via ADB, OCR the OTP, type back on PC
+
+The framework does not yet expose an `IScreen` constructor for `ScreenOperationsManager`. Switch the shared `screenHolder` from a class that extends `ScreenOperationsConfig` for the phone-side OCR step.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import com.oculix.framework.config.ScreenOperationsConfig;
+import com.oculix.framework.managers.ScreenOperationsManager;
+import org.sikuli.android.ADBScreen;
+import org.sikuli.script.FindFailed;
+import org.sikuli.script.Region;
+
+class Login2FA extends ScreenOperationsConfig {
+
+    public boolean run(ScreenOperationsManager sm, String user, String pass)
+            throws FindFailed {
+        // PC — enter credentials.
+        sm.clickOn("username_field.png");
+        sm.typeText(user);
+        sm.clickOn("password_field.png");
+        sm.typeTextWithEnter(pass);
+        sm.waitForText("Waiting for verification code", 10);
+
+        // Phone — factory catches "no device attached" cleanly.
+        ADBScreen phone = ADBScreen.start();
+        if (phone == null || !phone.isValid()) {
+            throw new IllegalStateException("No Android device via ADB");
+        }
+
+        // Switch to phone for OCR, restore PC region on any exit path.
+        Region previous = screenHolder.get();
+        String otp;
+        screenHolder.set(phone);
+        try {
+            otp = sm.extractTextNearImage("otp_label.png", 0.9, 200);
+        } finally {
+            screenHolder.set(previous);
+        }
+
+        // Back on PC — type the digits and submit.
+        sm.typeText(otp.replaceAll("[^0-9]", ""));
+        sm.clickOn("submit_otp.png");
+        return sm.waitForElement("dashboard_logo.png", 10);
+    }
+}
+```
+
+</CodeWindow>
+
+## 18. Parallel VNC pool of N workers
+
+One `ScreenOperationsManager` per worker thread, constructed **inside** the runnable body so the ThreadLocal binds on the worker.
+
+<CodeWindow title="AnyTest.java">
+
+```java
+import com.oculix.framework.managers.ScreenOperationsManager;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+List<String> hosts = List.of(
+    "vnc-01.internal", "vnc-02.internal", "vnc-03.internal",
+    "vnc-04.internal", "vnc-05.internal");
+
+ExecutorService pool = Executors.newFixedThreadPool(5);
+for (String host : hosts) {
+    pool.submit(() -> {
+        // Construct on the worker thread so the ThreadLocal binds locally.
+        ScreenOperationsManager sm = new ScreenOperationsManager(
+            host, 5901, /*connTimeoutS=*/10, /*timeoutS=*/300);
+        sm.clickOn("login_button.png");
+        sm.typeText("alice");
+        sm.waitForElement("dashboard_logo.png", 15);
+    });
+}
+pool.shutdown();
+pool.awaitTermination(30, TimeUnit.MINUTES);
+```
+
+</CodeWindow>
+
+<Aside type="note" title="Password-protected VNC targets">
+  The dedicated `ScreenOperationsManager(host, port, connTimeoutS, timeoutS)` constructor calls `VNCScreen.start(host, port, connTimeoutS, timeoutS)` — the password-less overload. For a password-protected server, call `VNCScreen.start(host, port, password, connTimeoutS, timeoutS)` directly and set the result on the shared `screenHolder` from a class extending `ScreenOperationsConfig`.
+</Aside>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="Troubleshooting"
+    description="Every failure mode we know about, indexed by symptom — with the diagnostic and the fix."
+    href="/reference/troubleshooting/"
+  />
+  <LinkCard
+    title="Page-object pattern"
+    description="How to compose these recipes into a real Page-Object test suite, using composition and the sm façade."
+    href="/patterns/page-object/"
+  />
+  <LinkCard
+    title="Parallel VNC sessions"
+    description="Deep dive into the pool recipe — InheritableThreadLocal contract, sizing, gotchas."
+    href="/patterns/parallel-vnc/"
+  />
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="The façade — every method available on sm, canonical link to the underlying Manager."
+    href="/managers/screen-operations/"
+  />
+</CardGrid>

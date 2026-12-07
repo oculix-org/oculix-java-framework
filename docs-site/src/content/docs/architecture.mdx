@@ -1,0 +1,318 @@
+---
+title: Architecture
+description: How ScreenOperationsConfig, ScreenOperationsManager, the six sub-Managers and the InheritableThreadLocal Region model fit together.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../components/CodeWindow.astro';
+
+The runtime shape of the framework in one page: which class holds the state, who constructs whom, and why the seams are where they are. If you only want to write tests, [Getting started](/getting-started/) is enough. If you want parallel VNC, multiple monitors, or custom sub-Managers — read on.
+
+## Class hierarchy at a glance
+
+Two classes and six sub-Managers. Nothing more.
+
+<CardGrid>
+  <Card title="ScreenOperationsConfig — abstract bedrock" icon="seti:lock">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">Initialises OculiX (SikuliX-continuation), applies the tuned settings, holds the per-thread `InheritableThreadLocal<Region>` and the `RunConfiguration` singleton. Never instantiated directly.</p>
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Package</strong> — `com.oculix.framework.config`</p>
+  </Card>
+  <Card title="ScreenOperationsManager — the façade" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0">Extends `ScreenOperationsConfig`. Owns the six sub-Managers as `private final` fields, wires them in its two constructors, and re-exposes their methods as flat delegates. This is the class your tests instantiate.</p>
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Package</strong> — `com.oculix.framework.managers`</p>
+  </Card>
+</CardGrid>
+
+<Aside type="note" title="Two layers, one visible">
+- **Internal** — `ScreenOperationsManager` inherits from `ScreenOperationsConfig`. You do not see this seam.
+- **External** — you instantiate `ScreenOperationsManager` and call methods on the instance. Composition, not inheritance.
+</Aside>
+
+## The composition pattern
+
+Every test looks the same shape. One instance, method calls.
+
+<CodeWindow title="Anywhere in your tests">
+
+```java
+import com.oculix.framework.managers.ScreenOperationsManager;
+
+ScreenOperationsManager screen = new ScreenOperationsManager();
+
+screen.clickOn("login.png");
+screen.typeText("alice");
+screen.waitForElement("dashboard.png", 10);
+```
+
+</CodeWindow>
+
+<CardGrid>
+  <Card title="Fields are private, classes are public" icon="seti:lock">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>`private final` inside the façade, `public class` on their own</strong>. From a standard test you go through `screen.clickOn(...)`. Advanced users can still `new ClickManager(screenHolder, 0, typeManager)` for custom wiring — the sub-Managers are not sealed.</p>
+  </Card>
+  <Card title="Delegates are flat" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>One flat surface</strong>. `screen.clickOn(...)` calls `clickManager.clickOn(...)` internally. No hidden logic between the call and the sub-Manager.</p>
+  </Card>
+  <Card title="Page objects hold `screen`" icon="puzzle">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Composition all the way</strong>. Each page class receives a `ScreenOperationsManager` in its constructor and delegates. No inheritance, no `extends`.</p>
+  </Card>
+  <Card title="No annotations, no DI" icon="warning">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>No `@Page`, no `@Find`, no Spring context</strong>. Every wire is explicit — a constructor, a field, a method call.</p>
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Two paths to a sub-Manager">
+- **Standard (recommended)** — instantiate `ScreenOperationsManager`, call `screen.clickOn(...)`. Because it extends `ScreenOperationsConfig`, you get the SikuliX-continuation Settings tuning, the `InheritableThreadLocal<Region>` and the `RunConfiguration` singleton wired for free. Every downstream call inherits a coherent runtime.
+- **Advanced** — instantiate a sub-Manager directly (`new ClickManager(screenHolder, highlightDelay, typeManager)`) when you need a custom composition, a custom `ThreadLocal<Region>`, or a Manager wired around a screen the façade does not know about. You take responsibility for initialising the Settings and the `screenHolder` yourself — nothing else does it for you.
+</Aside>
+
+## The two constructors
+
+<CodeWindow title="Local screen">
+
+```java
+ScreenOperationsManager screen = new ScreenOperationsManager();
+```
+
+</CodeWindow>
+
+<CodeWindow title="Remote VNC">
+
+```java
+String host = "vnc-host.internal";
+int port = 5901;
+int connTimeout = 10;   // seconds — connection to the VNC server
+int timeout = 300;      // seconds — read timeout on the RFB pipe
+
+ScreenOperationsManager screen = new ScreenOperationsManager(host, port, connTimeout, timeout);
+```
+
+</CodeWindow>
+
+<Steps>
+
+1. **`super()` runs `ScreenOperationsConfig` init** — local `Screen` bootstrap or `VNCScreen.start(host, port, connTimeout, timeout)` RFB handshake.
+
+2. **SikuliX-continuation Settings applied** — `MoveMouseDelay = 0`, `WaitScanRate = 15`, `ActionLogs = false`, `InfoLogs = false`, `CheckLastSeen = false`. Values baked in after real CI runs, never touched again.
+
+3. **`RunConfiguration.INSTANCE` resolves the project context** — walks up to find `.prj`, reads env vars and system properties for timeouts and paths.
+
+4. **Six sub-Managers wired in the constructor body** — `typeManager` first (needed by `clickManager`), then the others, in a specific order that reflects their inter-dependencies.
+
+5. **The façade instance is ready** — every method call from now on routes through the sub-Managers via delegation.
+
+</Steps>
+
+## The `InheritableThreadLocal<Region>` model
+
+OculiX's `Screen` is process-global. That is fine for a single test running serially, and a disaster for two tests running in parallel in the same JVM.
+
+<CodeWindow title="ScreenOperationsConfig.java (l.97)">
+
+```java
+protected static InheritableThreadLocal<Region> screenHolder = new InheritableThreadLocal<>();
+```
+
+</CodeWindow>
+
+<CardGrid>
+  <Card title="Inheritable — not plain ThreadLocal" icon="star">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Child threads inherit the parent's Region at creation time</strong>. When you launch workers via an `ExecutorService`, they see the parent's target screen for free — no explicit re-binding.</p>
+  </Card>
+  <Card title="Per-thread routing" icon="puzzle">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Thread A drives VNC #1, Thread B drives VNC #2</strong>. Each sets its own Region in `screenHolder`; every Manager call reads that holder and dispatches accordingly. No shared lock, no `synchronized` block.</p>
+  </Card>
+  <Card title="Three-level fallback" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>`screenHolder.get()` → `base` → OculiX primary screen</strong>. Serial tests that ignore the holder still work — they land on the primary screen via the fallback chain.</p>
+  </Card>
+  <Card title="Contract caveat" icon="warning">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Reassignment is not propagated retroactively</strong>. Standard `InheritableThreadLocal` contract — children get the parent's value at creation, later parent reassignments do NOT reach already-running children.</p>
+  </Card>
+</CardGrid>
+
+## The six sub-Managers
+
+Each owns a single area of behaviour. All six are `private final` fields of `ScreenOperationsManager`, wired in the constructor, never re-exposed.
+
+<CardGrid>
+  <Card title="ClickManager" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0"><strong>8 façade methods</strong></p>
+    <p style="font-size:0.9rem;color:var(--sl-color-gray-3);margin:0">click, double-click, hover, click-near-image, click-and-type-near-image, click-top-right-corner, click-window-centre. Holds a back-reference to `typeManager` for the "click and type" combo.</p>
+  </Card>
+  <Card title="TypeManager" icon="pencil">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0"><strong>4 façade methods</strong></p>
+    <p style="font-size:0.9rem;color:var(--sl-color-gray-3);margin:0">type, type+Enter, paste from clipboard, insert into a field located by image. First Manager wired in the constructor because `clickManager` needs a reference to it.</p>
+  </Card>
+  <Card title="WaitManager" icon="seti:clock">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0"><strong>16 façade methods</strong></p>
+    <p style="font-size:0.9rem;color:var(--sl-color-gray-3);margin:0">wait for element, wait for disappearance, assert presence, wait for screen stable, race a list of sprites, verify absence, hard-fail on mismatch. Holds a back-reference to `clickManager` for the "wait then click" combo.</p>
+  </Card>
+  <Card title="OCRManager" icon="magnifier">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0"><strong>9 façade methods</strong></p>
+    <p style="font-size:0.9rem;color:var(--sl-color-gray-3);margin:0">wait for text, click on text, detect label/value pair on the same row with numeric variant tolerance. Talks to OculiX's bundled Tesseract by default; PaddleOCR HTTP backend as opt-in.</p>
+  </Card>
+  <Card title="RegionManager" icon="seti:crystal">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0"><strong>8 façade methods</strong></p>
+    <p style="font-size:0.9rem;color:var(--sl-color-gray-3);margin:0">build a sub-region below an anchor, scroll and find image, scroll and find text, extract text near image, click a table cell by row identifier + column header. Holds back-references to `waitManager` and `ocrManager`.</p>
+  </Card>
+  <Card title="CaptureManager" icon="laptop">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0 0 8px 0"><strong>12 façade methods + `TestRecorder`</strong></p>
+    <p style="font-size:0.9rem;color:var(--sl-color-gray-3);margin:0">screenshots, red-rectangle highlight, crosshair, annotation banner, stability-aware capture, error post-mortem with sidecar `.txt`, streaming GIF recording.</p>
+  </Card>
+</CardGrid>
+
+<Aside type="note" title="Why six, not one god-class">
+- **Extension** — two devs can extend Click and Type in parallel without merge conflicts.
+- **Navigation** — IDE symbol search finds `waitForElement` in `WaitManager`, not in a 5000-line utility.
+- **Testing** — each sub-Manager mocks cleanly for unit tests without pulling the whole world.
+- **Opinionated** — the split reflects what real tests grouped after a few years. Fork it and re-split if your suite calls for something else.
+</Aside>
+
+## The tuned SikuliX-continuation Settings
+
+Applied once in `ScreenOperationsConfig`, JVM-wide, never touched from tests. Every value was learned the hard way.
+
+<CardGrid>
+  <Card title="MoveMouseDelay = 0" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Cursors do not need to drift at YouTube-tutorial pace</strong>. Reclaims seconds per click.</p>
+  </Card>
+  <Card title="WaitScanRate = 15" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Three scans per second is fine for a dev, not for CI</strong>. 15 scans per second cuts wait latency to sub-100 ms on a hit.</p>
+  </Card>
+  <Card title="ActionLogs = false" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>OculiX's default logs are industrial-grade</strong>. Off by default, framework logs via SLF4J + Logback.</p>
+  </Card>
+  <Card title="InfoLogs = false" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Same reason</strong>. Silences the second stream that would otherwise flood CI stdout.</p>
+  </Card>
+  <Card title="CheckLastSeen = false" icon="warning">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Fresh captures, not memories</strong>. Prevents SikuliX from returning a stale cached match after the screen has changed.</p>
+  </Card>
+  <Card title="SIMILARITY_THRESHOLD = 0.99" icon="star">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Hard miss over fuzzy hit</strong>. A wrong click costs more than a missed one. Override per call with the `similarity` overload.</p>
+  </Card>
+</CardGrid>
+
+## `RunConfiguration` — the project context
+
+An immutable singleton auto-instantiated on first access. Composed of five typed sub-configs so it stops being a flat 100-field bag.
+
+<CardGrid>
+  <Card title="PathConfig" icon="seti:folder">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">Project root, logs folder, reports folder, Logback config path.</p>
+  </Card>
+  <Card title="TimeoutConfig" icon="seti:clock">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">Global timeout, per-platform (Web / Mobile / Windows), Appium new-command timeout.</p>
+  </Card>
+  <Card title="MobileConfig" icon="laptop">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">Appium directory + log, device console executable, platform, image-based testing flag.</p>
+  </Card>
+  <Card title="NetworkConfig" icon="puzzle">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">Session server host+port, proxy toggles, existing-session attach parameters.</p>
+  </Card>
+  <Card title="ExecutionConfig" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0">Host info, execution metadata, feature flags (self-healing, Time Capsule, Flutter, Shadow DOM), debug modes.</p>
+  </Card>
+</CardGrid>
+
+### Resolution priority — for every field
+
+<CardGrid>
+  <Card title="1 — System property" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>`-Dproject.dir=/path`</strong> — wins over everything below.</p>
+  </Card>
+  <Card title="2 — Environment variable" icon="approve-check">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>`PROJECT_DIR=/path`</strong> — process-wide default when no `-D` flag.</p>
+  </Card>
+  <Card title="3 — Auto-detection" icon="magnifier">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Walk up from `user.dir`</strong> to find a `.prj` marker file.</p>
+  </Card>
+  <Card title="4 — Documented default" icon="seti:lock">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>`user.dir` itself</strong>, or a sensible constant per field (`30 s` for timeout, `"default"` for profile, etc.).</p>
+  </Card>
+</CardGrid>
+
+<Aside type="caution" title="Internal — leave it alone">
+`RunConfiguration` is `protected static final`. Its five sub-configs live nested inside so they share its visibility envelope. Test code does not need to touch any of them — reach for a Manager method instead. If you find yourself calling `RunConfiguration.get().path().projectDir()` from a test, ask the framework's higher levels for the value.
+</Aside>
+
+## Lifecycle of a single call
+
+What happens, in order, when your test calls `screen.clickOn("submit.png")`:
+
+<Steps>
+
+1. ### The façade receives the call
+   `ScreenOperationsManager.clickOn(String)` delegates to `clickManager.clickOn(String)`.
+
+2. ### `ClickManager` resolves the active region
+   Reads `screenHolder.get()` → falls back to `base` → falls back to OculiX primary screen. Whichever hits first is the target.
+
+3. ### The Manager builds an OculiX `Pattern`
+   From the sprite path, applying the default similarity threshold (`0.99`) unless a per-call value is supplied.
+
+4. ### `region.click(pattern)` — boundary with OculiX
+   The framework releases control. OculiX runs OpenCV `matchTemplate` over the region's pixels.
+
+5. ### OculiX picks the best match
+   Above the similarity threshold, computes its centre, dispatches a mouse click via `java.awt.Robot`.
+
+6. ### The OS receives a synthetic mouse event
+   Native AWT sends it to the application under test — indistinguishable from a human click.
+
+7. ### The Manager logs and returns
+   SLF4J via the `FrameworkLog` markers (`INFO_M`, `PASS_M`, `WARN_M`, `ERROR_M`, `FAIL_M`) routed through Logback.
+
+</Steps>
+
+<Aside type="note" title="Where each layer ends">
+- **Steps 1–3** — framework code, cheap to reason about, cheap to unit-test.
+- **Step 4** — OculiX + OpenCV. Native code with well-defined failure modes (`FindFailed`).
+- **Steps 5–6** — the platform (`java.awt.Robot`). Beyond framework and OculiX control.
+- **Step 7** — framework again. Never fails.
+</Aside>
+
+## Design decisions — and their alternatives
+
+<CardGrid>
+  <Card title="InheritableThreadLocal — not DI" icon="rocket">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Simpler shape</strong>. No constructor arguments to thread through page objects, and child threads inherit for free. A DI container would demand `Screen` in every scope declaration.</p>
+  </Card>
+  <Card title="6 + 1 Managers — not one god-class" icon="puzzle">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Fewer merge conflicts</strong> when two devs extend the framework in parallel. Cleaner IDE navigation. Testable seams. A monolithic `SikuliUtil.java` gets there fast; nobody wants that.</p>
+  </Card>
+  <Card title="Abstract parent — not static utility" icon="star">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>Per-instance state</strong> (`base` Region, lazy resources) without global singletons. Static utilities force you to smuggle Region as an argument on every call.</p>
+  </Card>
+  <Card title="No annotations" icon="warning">
+    <p style="font-size:1rem;color:var(--sl-color-gray-2);margin:0"><strong>No `@Find`, no `@Page`, no `@AutoCapture`</strong>. Annotation-driven layers look elegant on day one, take longer to debug forever after. Plain method calls survive the debugger.</p>
+  </Card>
+</CardGrid>
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="ScreenOperationsManager"
+    description="Every method on the façade, grouped by the sub-Manager it delegates to."
+    href="/managers/screen-operations/"
+  />
+  <LinkCard
+    title="Page-object pattern"
+    description="How to layer your own LoginPage / DashboardPage classes on top via composition."
+    href="/patterns/page-object/"
+  />
+  <LinkCard
+    title="Parallel VNC sessions"
+    description="The practical recipe for driving two remote screens from one JVM, using the InheritableThreadLocal model."
+    href="/patterns/parallel-vnc/"
+  />
+  <LinkCard
+    title="PaddleOCR setup"
+    description="Wire the optional Python sidecar for higher-accuracy OCR — everything OCRManager and OculiX-bundled Tesseract cannot do alone."
+    href="/patterns/paddleocr-setup/"
+  />
+</CardGrid>

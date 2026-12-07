@@ -1,0 +1,201 @@
+---
+title: Parallel VNC sessions
+description: How ThreadLocal<Region>, VNCScreen, and ScreenOperationsConfig combine to run N test threads against N remote screens with zero shared state.
+tableOfContents:
+  minHeadingLevel: 2
+  maxHeadingLevel: 2
+---
+
+import { Aside, Card, CardGrid, LinkCard, Steps } from '@astrojs/starlight/components';
+import CodeWindow from '../../../components/CodeWindow.astro';
+
+## Overview
+
+Every OculiX test starts life as single-threaded — one screen, one flow, one browser. Real suites want more: five VNC targets in parallel, or five parallel Selenium Grid nodes each driving its own screen. Without care, that turns into a nightmare of shared state, race conditions, and one lucky screen getting all the clicks while the other four idle.
+
+The framework solves this at architecture level via a single `InheritableThreadLocal<Region>` in `ScreenOperationsConfig`. Each thread sets its own `Region` once; every Manager call thereafter routes to that region automatically. No global to fight, no threading gymnastics inside test code.
+
+The retrospective from a five-times-faster deployment on a real test farm is documented at [oculix.org/blog/2026-05-22-five-times-faster-parallel-vnc](https://oculix.org/blog/2026-05-22-five-times-faster-parallel-vnc/).
+
+## The core primitive
+
+Every Manager reads its target region from a shared holder declared once on the framework's abstract base class:
+
+<CodeWindow title="ScreenOperationsConfig.java">
+
+```java
+protected static InheritableThreadLocal<Region> screenHolder =
+    new InheritableThreadLocal<>();
+```
+
+</CodeWindow>
+
+Three things about this line matter:
+
+- **`InheritableThreadLocal`, not plain `ThreadLocal`** — child threads created by a parent (via `ExecutorService`, parallel `Stream`, `CompletableFuture`, JUnit's parallel test execution) inherit the parent's region **at creation time**. This is what makes the model transparent for test-runner-managed parallelism
+- **`protected static`** — every subclass (every Page Object) sees the same holder without importing it. Managers reach into it via constructor injection; pages never touch it
+- **`Region`, not `Screen`** — the holder can point at a sub-region (a specific window on a monitor, a specific VNC panel) as easily as at a full screen. This is what lets you drive multiple monitors on a single host in parallel
+
+## How a Manager uses the holder
+
+Every Manager receives the `ThreadLocal<Region>` at construction time and dispatches its work through `screenHolder.get()`.
+
+<CodeWindow title="WaitManager.java (excerpt)">
+
+```java
+public boolean waitForElement(String imagePath, int timeout) {
+    try {
+        executeWithSilencedLogs(() -> {
+            try {
+                screenHolder.get()
+                    .wait(new Pattern(imagePath), timeout)
+                    .highlight(highlightDelay);
+            } catch (FindFailed e) {
+                throw new RuntimeException(e);
+            }
+        });
+        return true;
+    } catch (RuntimeException e) {
+        return false;
+    }
+}
+```
+
+</CodeWindow>
+
+Note: `screenHolder.get()` returning `null` (no thread bound, no Manager constructed) makes the `.wait(...)` call throw `NullPointerException` on the spot. The framework's expectation is that either `new ScreenOperationsManager()` (primary screen) or `new ScreenOperationsManager(host, port, ...)` (VNC) is called before any Manager method — both wire the `screenHolder` through `ScreenOperationsConfig`'s constructor chain.
+
+Which means: a test that does not care about parallel sessions constructs one `ScreenOperationsManager()` and everything routes to OculiX's primary screen. The moment you want parallelism, you construct one `ScreenOperationsManager(host, port, ...)` **inside each worker's runnable body** and every subsequent call on that thread targets the right VNC screen.
+
+## Setting up a parallel VNC session
+
+The recipe below spawns five concurrent test threads, each driving its own VNC-connected remote screen. Each thread sets its own `Region` in the holder, then runs a full user scenario as if it were the only one.
+
+<CodeWindow title="ParallelTransferTest.java">
+
+```java
+import com.oculix.framework.managers.ScreenOperationsManager;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import java.util.List;
+
+class ParallelTransferTest {
+
+    static class VncTarget {
+        final String host; final int port;
+        VncTarget(String host, int port) { this.host = host; this.port = port; }
+    }
+
+    void runFiveInParallel() throws Exception {
+        List<VncTarget> targets = List.of(
+            new VncTarget("vnc-node-01.internal", 5901),
+            new VncTarget("vnc-node-02.internal", 5901),
+            new VncTarget("vnc-node-03.internal", 5901),
+            new VncTarget("vnc-node-04.internal", 5901),
+            new VncTarget("vnc-node-05.internal", 5901));
+
+        ExecutorService pool = Executors.newFixedThreadPool(5);
+
+        for (VncTarget t : targets) {
+            pool.submit(() -> {
+                // 1. Build a ScreenOperationsManager bound to this VNC target.
+                //    The dedicated VNC constructor wires ScreenOperationsConfig
+                //    to VNCScreen.start(host, port, connTimeout, timeout) under
+                //    the hood and sets the ThreadLocal on this worker thread.
+                ScreenOperationsManager sm = new ScreenOperationsManager(
+                    t.host, t.port, /*connTimeoutS=*/10, /*timeoutS=*/300);
+
+                // 2. Run the scenario — same code as single-threaded.
+                sm.clickOn("login_button.png");
+                sm.typeText("alice");
+                sm.clickOn("password_field.png");
+                sm.typeTextWithEnter("s3cret");
+                sm.waitForElement("dashboard_logo.png", 15);
+                // ... rest of the test
+            });
+        }
+
+        pool.shutdown();
+    }
+}
+```
+
+</CodeWindow>
+
+The scenario code inside each `submit` block is **byte-for-byte identical** to a single-threaded scenario. That is the payoff: five parallel VNC sessions run the same tests you already have, without a `synchronized` block, without a lock, without a shared field.
+
+## What the framework does under the hood
+
+<Steps>
+
+1. ### `new ScreenOperationsManager(host, port, connTimeout, timeout)` on a worker thread
+   The VNC-dedicated constructor calls `super(host, port, connTimeout, timeout)` on `ScreenOperationsConfig`, which in turn opens a `VNCScreen` via `VNCScreen.start(host, port, connTimeout, timeout)` — RFB handshake, pixel format negotiation, framebuffer event loop, the works. The remote screen is now addressable as any `Region` would be locally.
+
+2. ### The `screenHolder` ThreadLocal is set on this worker
+   Because construction happens on the worker thread, `screenHolder.set(...)` binds the VNC region to the current thread's `InheritableThreadLocal`. From this moment, every subsequent Manager call on this thread routes to the VNC screen.
+
+3. ### Every Manager call resolves through `screenHolder.get()`
+   `clickOn`, `typeText`, `waitForElement`, `captureRegion`, and every other method reads the ThreadLocal at call time. The worker thread only sees its own VNC region; the four peer threads have no way to interfere.
+
+4. ### Worker termination clears the holder automatically
+   Because it is a `ThreadLocal`, when the worker thread ends, the reference is dropped. GC reclaims the region reference. No explicit teardown needed for the holder.
+
+</Steps>
+
+## Custom Screen backends (ADB, multi-monitor, primary + secondary)
+
+When you need to point Managers at something other than the primary screen or a VNC target — an Android device via `ADBScreen`, a specific monitor via `new Screen(id)`, a custom sub-region — the constructor family does not yet cover that shape. Two workarounds are available today:
+
+- **Manipulate `screenHolder` directly from a Page** — a page extending `ScreenOperationsConfig` can read the `protected static InheritableThreadLocal<Region> screenHolder` and call `screenHolder.set(customRegion)` around the block that must target the custom screen. Wrap it in a `try/finally` that restores the previous value so subsequent calls on the same page revert to the desktop
+- **Wait for an `IScreen`-taking constructor** — the natural extension is `new ScreenOperationsManager(IScreen)`. Not present today; a candidate for a next minor release
+
+## Isolation gotchas
+
+<Aside type="caution" title="Global OculiX Settings still leak across threads">
+  The framework applies tuned SikuliX settings once at startup — `MoveMouseDelay`, `WaitScanRate`, `ActionLogs`, `CheckLastSeen`. These are process-global, not per-thread. If one Manager method mutates them mid-run (`RegionManager.setFastDragDelays` sets `Settings.DelayBefore* = 0.2` before every scroll), every parallel thread sees the change. Design your parallel flows expecting shared OculiX settings, or serialise the settings-mutating calls.
+</Aside>
+
+<Aside type="caution" title="Filesystem writes need per-thread paths">
+  `captureRegion` writes `capture_<timestamp>.png` into `savePath`. Two threads capturing to the same directory at the same millisecond race for the filename. Use per-thread subdirectories (`reports/thread_1/`, `reports/thread_2/`) or per-VNC-host paths to avoid collision. The framework does not append a thread-id automatically.
+</Aside>
+
+<Aside type="caution" title="`InheritableThreadLocal` copies AT thread creation, not on every read">
+  If a parent thread changes its `screenHolder` value after spawning a child, the child does **not** see the new value. This is the standard `InheritableThreadLocal` contract. In practice this bites when you set the holder inside an `ExecutorService.submit(...)` lambda while running on the pool's worker — the worker's ThreadLocal is bound at pool creation, not at submit time. The recipe above sets the holder **inside** the lambda's runnable body, on the worker itself, which is the correct spot.
+</Aside>
+
+<Aside type="caution" title="VNC latency dwarfs local screen latency">
+  A `find()` that takes 200 ms locally can take 2 seconds against a VNC screen if the RFB pipe is loaded. Bump your waits accordingly: `waitForElement(..., 30)` becomes reasonable for slow VNC nodes; five parallel VNC sessions on a saturated 1 Gbit link add measurable latency to every operation. Instrument, don't guess.
+</Aside>
+
+<Aside type="caution" title="Failure of one VNC node should not fail the pool">
+  `VNCScreen.open(...)` can throw when the remote is unreachable. Inside your worker, catch the exception, capture what state you can (`captureManager.captureOnError(t, ...)` still works with `screenHolder = null` — falls back to primary), and log the node ID. Do not let a single dead VNC bring down the whole parallel run.
+</Aside>
+
+## What "five times faster" actually meant
+
+The retrospective published on [oculix.org](https://oculix.org/blog/2026-05-22-five-times-faster-parallel-vnc/) covers the real numbers from a QA lab move: from **one screen, 90 minutes per suite** to **five parallel VNC nodes, 18 minutes per suite**. Note that the wall-clock speedup was 5.0×, but the CPU/RAM usage on the driving host went from 15 % to 68 % — parallel VNC is cheap in test-farm terms, but the driving JVM still does the OCR, the image matching, the capture encoding for five streams at once. Size the driving host accordingly.
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard
+    title="Architecture"
+    description="How ScreenOperationsConfig initialises SikuliX, applies tuned settings, detects the project root, and wires the Managers with the shared ThreadLocal<Region>."
+    href="/architecture/"
+  />
+  <LinkCard
+    title="Page-object pattern"
+    description="Why pages inherit from ScreenOperationsConfig and how the InheritableThreadLocal contract keeps them parallel-safe automatically."
+    href="/patterns/page-object/"
+  />
+  <LinkCard
+    title="Troubleshooting"
+    description="The half-dozen VNC-specific failure modes that account for most of the parallel-run bug reports."
+    href="/reference/troubleshooting/"
+  />
+  <LinkCard
+    title="Cookbook"
+    description="Ready-to-copy recipes including a five-thread VNC pool with per-thread capture directories."
+    href="/reference/cookbook/"
+  />
+</CardGrid>

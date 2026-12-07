@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Default logback configuration shipped with the framework.
+
+    Drop a logback.xml of your own in your application's
+    src/main/resources/ to override (Logback picks the user's
+    one first when both are present).
+-->
+<configuration>
+
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <!--
+                %marker carries the framework-level semantic tag (INFO / PASS /
+                WARN / ERROR / FAIL) emitted by FrameworkLog via SLF4J Markers.
+                When no marker is set (plain LOGGER.info(...)), Logback simply
+                renders an empty string in its place.
+            -->
+            <pattern>%d{HH:mm:ss.SSS} [%level] [%thread] %marker - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!--
+        Framework logs at INFO by default. Set to DEBUG to see the OCR
+        per-iteration text dumps, the dY pair-detection traces, and the
+        full PaddleOCR HTTP request/response trail.
+    -->
+    <logger name="com.oculix.framework" level="info" />
+
+    <!--
+        OculiX (the engine) logs are kept low — SLF4J-Nop is on its
+        classpath, so this is mostly belt-and-braces.
+    -->
+    <logger name="org.sikuli" level="warn" />
+
+    <root level="info">
+        <appender-ref ref="STDOUT" />
+    </root>
+
+</configuration>

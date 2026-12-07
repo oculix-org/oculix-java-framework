@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>io.github.oculix-org</groupId>
+    <artifactId>oculix-java-framework</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <name>OculiX Java Framework</name>
+    <description>
+        Manager-based Java framework on top of OculiX (visual automation,
+        screen + VNC, OCR). Companion to OculiX on the Java side, the way
+        the oculix pypi package is the companion on the Python side.
+    </description>
+    <url>https://github.com/oculix-org/oculix-java-framework</url>
+
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>julienmerconsulting</id>
+            <name>Julien Mer</name>
+        </developer>
+    </developers>
+
+    <properties>
+        <maven.compiler.source>17</maven.compiler.source>
+        <maven.compiler.target>17</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <slf4j.version>2.0.17</slf4j.version>
+        <logback.version>1.5.18</logback.version>
+        <jackson.version>2.19.0</jackson.version>
+        <junit.version>5.12.2</junit.version>
+
+        <maven.compiler.plugin.version>3.15.0</maven.compiler.plugin.version>
+        <maven.surefire.plugin.version>3.5.6</maven.surefire.plugin.version>
+        <exec.maven.plugin.version>3.5.0</exec.maven.plugin.version>
+    </properties>
+
+    <dependencies>
+        <!--
+            OculiX API - visual automation engine.
+            Version range "[3.0.4,)" means: minimum 3.0.4, always pulls the
+            latest available release from Maven Central on `mvn install`.
+            No pom bump needed when a new OculiX version ships.
+        -->
+        <dependency>
+            <groupId>io.github.oculix-org</groupId>
+            <artifactId>oculixapi</artifactId>
+            <version>[3.0.4,)</version>
+        </dependency>
+
+        <!-- Logging facade (implementation supplied by user; Logback is the default). -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>${slf4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <version>${logback.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- JSON for the PaddleOCR HTTP client. -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>${jackson.version}</version>
+        </dependency>
+
+        <!-- Tests. -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>${maven.compiler.plugin.version}</version>
+            </plugin>
+
+            <plugin>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>${maven.surefire.plugin.version}</version>
+            </plugin>
+
+            <!--
+                Auto-install the PaddleOCR Python server at build time.
+                The `paddleocrserver-powered` pypi package exposes a console
+                script of the same name. The Java client (PaddleOCRHttpClient)
+                spawns that console script at runtime when the server is not
+                already running.
+
+                `--user` keeps the install scoped to the developer's user site
+                rather than polluting the global site-packages.
+
+                Requires `python` and `pip` on the PATH. On CI without Python,
+                this execution can be skipped via `-Dpaddleocr.install.skip=true`
+                or by removing this plugin block.
+            -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>${exec.maven.plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>install-paddleocr-server</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>pip</executable>
+                            <arguments>
+                                <argument>install</argument>
+                                <argument>--user</argument>
+                                <argument>paddleocrserver-powered</argument>
+                            </arguments>
+                            <skip>${paddleocr.install.skip}</skip>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <profile>
+            <id>skip-paddleocr</id>
+            <properties>
+                <paddleocr.install.skip>true</paddleocr.install.skip>
+            </properties>
+        </profile>
+    </profiles>
+
+</project>
